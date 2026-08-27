@@ -1,0 +1,44 @@
+{
+  "baseline": {
+    "context_engineering": false,
+    "planning": false,
+    "verification": false,
+    "strong_prompt": false
+  },
+  "context_only": {
+    "context_engineering": true,
+    "planning": false,
+    "verification": false,
+    "strong_prompt": false
+  },
+  "planning_only": {
+    "context_engineering": false,
+    "planning": true,
+    "verification": false,
+    "strong_prompt": false
+  },
+  "verification_only": {
+    "context_engineering": false,
+    "planning": false,
+    "verification": true,
+    "strong_prompt": false
+  },
+  "strong_prompt_only": {
+    "context_engineering": false,
+    "planning": false,
+    "verification": false,
+    "strong_prompt": true
+  },
+  "context_plus_verification": {
+    "context_engineering": true,
+    "planning": false,
+    "verification": true,
+    "strong_prompt": false
+  },
+  "full": {
+    "context_engineering": true,
+    "planning": true,
+    "verification": true,
+    "strong_prompt": true
+  }
+}

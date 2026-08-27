@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.save
+.venv/
+results/
+.liveswebench-private/
+secret.txt

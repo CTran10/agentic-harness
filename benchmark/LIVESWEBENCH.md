@@ -1,0 +1,221 @@
+# LiveSWEBench operator runbook
+
+The adapter uses LiveSWEBench `agent` tasks as the workload and keeps the local-agent benchmark
+runner as the experiment engine. LiveSWEBench supplies the issue prompt, base commit, repository
+configuration, and hidden acceptance patch. The local runner supplies the seven harness variants,
+fixed budgets, telemetry, patch capture, Blackbox evidence, bcov export, and aggregate metrics.
+
+The adapter does not currently map LiveSWEBench `edit` or `autocomplete` tasks. Those task types
+change the initial repository state and would be a separate experiment from the autonomous harness
+ablation.
+
+Before a measured run, put this harness under Git and commit the exact implementation and
+configuration you intend to compare. `manifest.json` can only record `harness_git_commit` when
+`/Users/calvin/Documents/local-agent` is a Git checkout. Review ignored files before the first
+commit; `secret.txt`, editor backup files, generated results, and the private grader cache are
+excluded by the supplied `.gitignore`.
+
+## 1. Install LiveSWEBench separately
+
+Use a dedicated checkout and virtual environment. Do not open the LiveSWEBench checkout itself to
+the benchmark agent.
+
+```bash
+git clone https://github.com/LiveBench/liveswebench.git /Users/calvin/Documents/liveswebench
+cd /Users/calvin/Documents/liveswebench
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+```
+
+Record the commit before an experiment. Re-import tasks after changing the LiveSWEBench checkout;
+the private grader cache is pinned to that exact commit.
+
+## 2. Run the host doctor
+
+```bash
+cd /Users/calvin/Documents/local-agent
+python -m benchmark liveswebench doctor \
+  --root /Users/calvin/Documents/liveswebench \
+  --python /Users/calvin/Documents/liveswebench/.venv/bin/python
+```
+
+Review the tool paths and warnings. LiveSWEBench spans C++, Python, Node, and Java repositories, so
+requirements vary by selected task. Some tests require a running Docker daemon; Python tasks may
+need large environments or a GPU; FreeCodeCamp tasks require the expected Node/nvm/pnpm setup.
+The command exits `2` when a selected repository is missing a known required tool, while still
+printing a machine-readable receipt.
+
+On the 2026-08-27 readiness check for upstream commit
+`e9f4ac45a5a375b6143866cf4d33a56f71e13c8e`, this host was missing `cmake`, a Java 21 runtime, and
+`nvm`; the Docker CLI was installed but its daemon was unavailable. For the recommended first
+`json` pilot, install `cmake` and rerun the doctor with `--repo json`. Java 21 and `nvm` are needed
+before including `junit5`, `freeCodeCamp`, or `wagtail`; start Docker before selecting a task whose
+tests require it. Treat this as a snapshot and trust a fresh doctor receipt over this paragraph.
+
+## 3. List and select tasks
+
+The catalog contains only task selectors, base commits, prompt receipts/previews, and operational
+GPU flags. It never returns gold patches or hidden test patches.
+
+```bash
+python -m benchmark liveswebench list \
+  --root /Users/calvin/Documents/liveswebench \
+  --python /Users/calvin/Documents/liveswebench/.venv/bin/python \
+  --task-source huggingface \
+  --repo json
+```
+
+Start with one CPU task from a repository whose toolchain is already available. Use the returned
+`repo_name:task_num` value as the import selector.
+
+## 4. Import a pilot task
+
+The import downloads the selected task metadata when needed and clones its repository into the
+LiveSWEBench checkout. It writes two files:
+
+- a public generic task file containing the prompt and external command receipts;
+- an owner-only private grader cache containing only the selected hidden test patches.
+
+The private cache must stay outside every task repository, outside model context, and out of version
+control. The adapter enforces the first boundary and writes the cache with mode `0600`.
+Each public verifier command contains a fingerprint of its corresponding private grader record, so
+an accidentally replaced or edited cache is reported as infrastructure failure rather than scored.
+
+```bash
+mkdir -p /Users/calvin/Documents/local-agent/benchmark-data
+python -m benchmark liveswebench import \
+  --root /Users/calvin/Documents/liveswebench \
+  --python /Users/calvin/Documents/liveswebench/.venv/bin/python \
+  --task json:<task-number> \
+  --output /Users/calvin/Documents/local-agent/benchmark-data/liveswebench-pilot.json \
+  --max-model-turns 20 \
+  --max-tool-calls 60 \
+  --max-total-tokens 100000 \
+  --max-wall-clock-seconds 900
+```
+
+Dependency setup is enabled by default. It runs before telemetry and must leave the versioned Git
+state clean. A failed install or setup-induced source change is a preparation failure, not a failed
+agent solution. Setup currently runs once per task/configuration run for isolation, so pilot on one
+task before committing to a large matrix.
+
+### Optional Blackbox evidence
+
+The current Blackbox `changes HEAD..WORKTREE --json` contract can be attached at import time:
+
+```bash
+python -m benchmark liveswebench import \
+  --root /Users/calvin/Documents/liveswebench \
+  --python /Users/calvin/Documents/liveswebench/.venv/bin/python \
+  --task json:<task-number> \
+  --output /Users/calvin/Documents/local-agent/benchmark-data/liveswebench-pilot.json \
+  --blackbox-executable /Users/calvin/Documents/blackbox/.venv/bin/blackbox
+```
+
+Blackbox runs on a compact base-commit clone with the captured candidate patch applied. Dependency
+directories are not copied. Blackbox remains evidence, not the correctness grader.
+
+## 5. Run one baseline pilot
+
+Load the exact model in LM Studio and enable usage reporting. The benchmark rejects model responses
+without per-call token usage because zero-token rows would invalidate the efficiency comparison.
+
+```bash
+python -m benchmark run \
+  --tasks /Users/calvin/Documents/local-agent/benchmark-data/liveswebench-pilot.json \
+  --config baseline \
+  --model qwen/qwen3-14b \
+  --base-url http://127.0.0.1:1234/v1 \
+  --experiment-id liveswebench-pilot-baseline
+```
+
+Inspect these fields before scaling up:
+
+- `runs.jsonl`: `preparation_error`, `execution_error`, `artifact_errors`,
+  `termination_reason`, `grader_error`, `verified_success`, `false_success`, and token/timing
+  counters;
+- `artifacts/<run_id>/setup.txt` and `liveswebench-setup.log`;
+- `artifacts/<run_id>/patch.diff`;
+- `artifacts/<run_id>/external-verifier.txt` and `liveswebench-hidden-tests.log`;
+- `summary.json`: the aggregate verified and efficiency metrics.
+
+The strict grader uses exit code `0` for acceptance, `1` for candidate rejection, and `2` for an
+infrastructure failure. This is intentionally stricter than LiveSWEBench's stock log-oriented test
+command, whose completion alone does not establish that tests passed.
+Required agent and repository artifacts must be captured before grading; a capture failure is a
+runtime failure and can never become a verified success.
+
+## 6. Enable bcov for the pilot
+
+Register one exact bcov configuration for each selected harness profile and create a JSON map:
+
+```json
+{
+  "baseline": "sys_registered_baseline",
+  "context_only": "sys_registered_context_only",
+  "planning_only": "sys_registered_planning_only",
+  "verification_only": "sys_registered_verification_only",
+  "strong_prompt_only": "sys_registered_strong_prompt_only",
+  "context_plus_verification": "sys_registered_context_plus_verification",
+  "full": "sys_registered_full"
+}
+```
+
+Start the authenticated loopback collector with a stable secret held only in the environment:
+
+```bash
+BCOV_INGEST_TOKEN='replace-with-at-least-32-random-characters' \
+/Users/calvin/Documents/ChatGPT/bcov/.venv/bin/bcov-server --no-open
+```
+
+Then repeat the one-task pilot with:
+
+```bash
+BCOV_INGEST_TOKEN='the-same-local-token' \
+python -m benchmark run \
+  --tasks /Users/calvin/Documents/local-agent/benchmark-data/liveswebench-pilot.json \
+  --config baseline \
+  --bcov-config-map /absolute/path/to/bcov-config-map.json \
+  --bcov-collector-url http://127.0.0.1:7341/api/observations \
+  --experiment-id liveswebench-pilot-observed
+```
+
+Confirm the row's `observability.status` is `sent` and inspect the trace in bcov before running the
+matrix. Prompts, tool argument values/results, final answers, hidden tests, and grader logs stay out
+of the bcov observation envelope.
+
+## 7. Run the ablation matrix
+
+After one baseline task passes all operational checks, import a small balanced CPU task set and run
+the same tasks across all seven configurations:
+
+```bash
+python -m benchmark run \
+  --tasks /Users/calvin/Documents/local-agent/benchmark-data/liveswebench-study.json \
+  --config baseline \
+  --config context_only \
+  --config planning_only \
+  --config verification_only \
+  --config strong_prompt_only \
+  --config context_plus_verification \
+  --config full \
+  --bcov-config-map /absolute/path/to/bcov-config-map.json \
+  --bcov-collector-url http://127.0.0.1:7341/api/observations \
+  --experiment-id liveswebench-ablation-01
+```
+
+Use the same model artifact, quantization, context limit, sampling settings, task set, and resource
+budgets for every profile. Keep GPU tasks in a separate stratum. Record host load and thermal state,
+and repeat the experiment with a counterbalanced order before drawing performance conclusions from
+small differences.
+
+## Current integration boundaries
+
+- LiveSWEBench is the task and hidden-test provider; it is not the experiment scheduler.
+- The adapter supports autonomous `agent` tasks only.
+- Blackbox's current one-shot integration is deterministic change evidence. Deeper snapshot, trace,
+  impact, or replay evidence still needs task-specific orchestration.
+- bcov receives privacy-bounded runtime observations and registered configuration identity. It does
+  not execute the benchmark or decide correctness.
+- A formal study still needs operator-owned task selection, environment calibration, repeated runs,
+  and statistical analysis. Passing this runbook proves the plumbing, not the research conclusion.
