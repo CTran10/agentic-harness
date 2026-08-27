@@ -15,11 +15,38 @@ from benchmark.bcov_registration import (
     resolve_clean_code_revision,
     validate_registration_receipt,
 )
+from benchmark.cli import _registration_limits, build_parser
 from benchmark.config import ModelSettings
 from harness import HarnessConfiguration, ResourceLimits, build_system_prompt
 
 
 class BcovRegistrationTests(unittest.TestCase):
+    def test_cli_accepts_a_complete_explicit_limit_profile(self) -> None:
+        arguments = build_parser().parse_args(
+            [
+                "bcov",
+                "register",
+                "--bcov-executable",
+                "/tmp/bcov",
+                "--bcov-project",
+                "/tmp/project",
+                "--output-dir",
+                "/tmp/output",
+                "--model-revision",
+                "model-revision",
+                "--max-model-turns",
+                "20",
+                "--max-tool-calls",
+                "60",
+                "--max-total-tokens",
+                "100000",
+                "--max-wall-clock-seconds",
+                "900",
+            ]
+        )
+
+        self.assertEqual(_registration_limits(arguments), ResourceLimits())
+
     def test_registers_exact_prompts_and_writes_the_runtime_map(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

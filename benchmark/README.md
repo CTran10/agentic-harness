@@ -144,6 +144,10 @@ Increment the prompt version only when prompt text changes. An observed run vali
 receipt against the current clean commit, model request, task limits, prompts, policies, and tool
 schemas before starting.
 
+Before a task file exists, replace `--tasks` with all four explicit ceilings:
+`--max-model-turns`, `--max-tool-calls`, `--max-total-tokens`, and
+`--max-wall-clock-seconds`. The later task file must use the same values.
+
 Generate privacy-safe bcov observation artifacts without starting a collector:
 
 ```bash

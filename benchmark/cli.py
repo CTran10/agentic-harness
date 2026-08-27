@@ -92,7 +92,11 @@ def build_parser() -> argparse.ArgumentParser:
         "register",
         help="register selected harness profiles and write the run-time ID map",
     )
-    register.add_argument("--tasks", type=Path, required=True)
+    register.add_argument(
+        "--tasks",
+        type=Path,
+        help="task file supplying one shared limit profile",
+    )
     register.add_argument("--bcov-executable", type=Path, required=True)
     register.add_argument("--bcov-project", type=Path, required=True)
     register.add_argument("--output-dir", type=Path, required=True)
@@ -122,6 +126,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     register.add_argument("--prompt-version", type=int, default=1)
     register.add_argument("--timeout", type=float, default=30.0)
+    register.add_argument("--max-model-turns", type=int)
+    register.add_argument("--max-tool-calls", type=int)
+    register.add_argument("--max-total-tokens", type=int)
+    register.add_argument("--max-wall-clock-seconds", type=float)
 
     liveswebench = commands.add_parser(
         "liveswebench",
@@ -261,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
             if unknown:
                 raise ValueError(f"Unknown harness configurations: {', '.join(unknown)}")
             configurations = [all_configurations[name] for name in requested_names]
-            tasks = load_tasks(arguments.tasks)
+            limits = _registration_limits(arguments)
             model_settings = ModelSettings(
                 identifier=arguments.model,
                 revision=arguments.model_revision,
@@ -277,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
                 bcov_project=arguments.bcov_project,
                 output_directory=arguments.output_dir,
                 configurations=configurations,
-                limits=shared_resource_limits(tasks),
+                limits=limits,
                 model_settings=model_settings,
                 code_revision=resolve_clean_code_revision(repository_root),
                 provider=arguments.provider,
@@ -365,3 +373,27 @@ def _sampling_settings(value: str) -> dict[str, object]:
             "sampling settings must be a JSON object"
         )
     return parsed
+
+
+def _registration_limits(arguments: argparse.Namespace) -> ResourceLimits:
+    explicit = {
+        "max_model_turns": arguments.max_model_turns,
+        "max_tool_calls": arguments.max_tool_calls,
+        "max_total_tokens": arguments.max_total_tokens,
+        "max_wall_clock_seconds": arguments.max_wall_clock_seconds,
+    }
+    provided = {name: value for name, value in explicit.items() if value is not None}
+    if arguments.tasks is not None:
+        if provided:
+            raise ValueError("--tasks cannot be combined with explicit registration limits")
+        return shared_resource_limits(load_tasks(arguments.tasks))
+    if len(provided) != len(explicit):
+        raise ValueError(
+            "bcov registration requires --tasks or all four explicit resource limits"
+        )
+    return ResourceLimits(
+        max_model_turns=arguments.max_model_turns,
+        max_tool_calls=arguments.max_tool_calls,
+        max_total_tokens=arguments.max_total_tokens,
+        max_wall_clock_seconds=arguments.max_wall_clock_seconds,
+    )

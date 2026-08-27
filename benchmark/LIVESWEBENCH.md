@@ -178,6 +178,8 @@ receipt beside it. Reuse the same output directory only for an identical registr
 output directory when the model or budgets change, and increment `--prompt-version` only when the
 registered prompt text changes. A run using this map validates the sibling receipt against the
 current clean commit and all behavior-affecting settings before preparing a task.
+Registration may also happen before import by replacing `--tasks` with all four explicit resource
+limit options; the imported task must then use those exact limits.
 
 Start the authenticated loopback collector with a stable secret held only in the environment:
 
