@@ -124,14 +124,25 @@ the evidence Blackbox sees.
 
 ## bcov observability
 
-Map each selected harness profile to an already registered bcov configuration:
+Register exact bcov identities for the selected task budget and model artifact from a clean
+local-agent commit:
 
-```json
-{
-  "baseline": "sys_registered_baseline",
-  "full": "sys_registered_full"
-}
+```bash
+python -m benchmark bcov register \
+  --tasks /absolute/path/to/tasks.json \
+  --bcov-executable /absolute/path/to/bcov \
+  --bcov-project /absolute/path/to/local-agent \
+  --output-dir /absolute/private/path/to/registration-v1 \
+  --model qwen/qwen3-14b \
+  --model-revision EXACT_MODEL_ARTIFACT_REVISION
 ```
+
+The command writes `bcov-config-map.json` for `benchmark run` plus configuration manifests and a
+registration receipt. Stable exact prompt sources live under the bcov project's private `.bcov`
+state. Re-register into a new output directory when the model request or resource limits change.
+Increment the prompt version only when prompt text changes. An observed run validates the sibling
+receipt against the current clean commit, model request, task limits, prompts, policies, and tool
+schemas before starting.
 
 Generate privacy-safe bcov observation artifacts without starting a collector:
 
@@ -139,7 +150,8 @@ Generate privacy-safe bcov observation artifacts without starting a collector:
 python -m benchmark run \
   --tasks /absolute/path/to/tasks.json \
   --config baseline \
-  --bcov-config-map /absolute/path/to/bcov-config-map.json
+  --model-revision EXACT_MODEL_ARTIFACT_REVISION \
+  --bcov-config-map /absolute/private/path/to/registration-v1/bcov-config-map.json
 ```
 
 To send the same observations to the authenticated local collector, keep the token in the
@@ -150,7 +162,8 @@ BCOV_INGEST_TOKEN='at-least-32-random-characters' \
 python -m benchmark run \
   --tasks /absolute/path/to/tasks.json \
   --config baseline \
-  --bcov-config-map /absolute/path/to/bcov-config-map.json \
+  --model-revision EXACT_MODEL_ARTIFACT_REVISION \
+  --bcov-config-map /absolute/private/path/to/registration-v1/bcov-config-map.json \
   --bcov-collector-url http://127.0.0.1:7341/api/observations
 ```
 

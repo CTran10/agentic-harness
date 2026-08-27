@@ -5,6 +5,12 @@ import json
 import os
 from pathlib import Path
 
+from benchmark.bcov_registration import (
+    register_configurations,
+    resolve_clean_code_revision,
+    shared_resource_limits,
+    validate_registration_receipt,
+)
 from benchmark.config import (
     DEFAULT_CONFIGURATION_FILE,
     ModelSettings,
@@ -46,6 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="configuration name; repeat for a matrix (default: baseline)",
     )
     run.add_argument("--model", default="qwen/qwen3-14b")
+    run.add_argument("--model-revision")
     run.add_argument("--base-url", default="http://127.0.0.1:1234/v1")
     run.add_argument("--quantization")
     run.add_argument("--context-limit", type=int)
@@ -75,6 +82,46 @@ def build_parser() -> argparse.ArgumentParser:
     summarize = commands.add_parser("summarize", help="rebuild summary metrics")
     summarize.add_argument("runs", type=Path)
     summarize.add_argument("--output", type=Path)
+
+    bcov = commands.add_parser(
+        "bcov",
+        help="register exact local-agent identities with bcov",
+    )
+    bcov_commands = bcov.add_subparsers(dest="bcov_command", required=True)
+    register = bcov_commands.add_parser(
+        "register",
+        help="register selected harness profiles and write the run-time ID map",
+    )
+    register.add_argument("--tasks", type=Path, required=True)
+    register.add_argument("--bcov-executable", type=Path, required=True)
+    register.add_argument("--bcov-project", type=Path, required=True)
+    register.add_argument("--output-dir", type=Path, required=True)
+    register.add_argument(
+        "--configuration-file",
+        type=Path,
+        default=DEFAULT_CONFIGURATION_FILE,
+    )
+    register.add_argument(
+        "--config",
+        action="append",
+        dest="configurations",
+        help="configuration name; repeat to register a subset (default: all)",
+    )
+    register.add_argument("--provider", default="lm-studio")
+    register.add_argument("--api-version", default="openai-chat-completions-v1")
+    register.add_argument("--model", default="qwen/qwen3-14b")
+    register.add_argument("--model-revision", required=True)
+    register.add_argument("--base-url", default="http://127.0.0.1:1234/v1")
+    register.add_argument("--quantization")
+    register.add_argument("--context-limit", type=int)
+    register.add_argument("--temperature", type=float, default=0.0)
+    register.add_argument(
+        "--sampling-settings",
+        default="{}",
+        help="same additional JSON object that will be passed to benchmark run",
+    )
+    register.add_argument("--prompt-version", type=int, default=1)
+    register.add_argument("--timeout", type=float, default=30.0)
 
     liveswebench = commands.add_parser(
         "liveswebench",
@@ -205,10 +252,46 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return 0
 
+    if arguments.command == "bcov":
+        try:
+            sampling_settings = _sampling_settings(arguments.sampling_settings)
+            all_configurations = load_configurations(arguments.configuration_file)
+            requested_names = arguments.configurations or list(all_configurations)
+            unknown = [name for name in requested_names if name not in all_configurations]
+            if unknown:
+                raise ValueError(f"Unknown harness configurations: {', '.join(unknown)}")
+            configurations = [all_configurations[name] for name in requested_names]
+            tasks = load_tasks(arguments.tasks)
+            model_settings = ModelSettings(
+                identifier=arguments.model,
+                revision=arguments.model_revision,
+                base_url=arguments.base_url,
+                quantization=arguments.quantization,
+                context_limit=arguments.context_limit,
+                temperature=arguments.temperature,
+                sampling_settings=sampling_settings,
+            )
+            repository_root = Path(__file__).resolve().parents[1]
+            receipt = register_configurations(
+                bcov_executable=arguments.bcov_executable,
+                bcov_project=arguments.bcov_project,
+                output_directory=arguments.output_dir,
+                configurations=configurations,
+                limits=shared_resource_limits(tasks),
+                model_settings=model_settings,
+                code_revision=resolve_clean_code_revision(repository_root),
+                provider=arguments.provider,
+                api_version=arguments.api_version,
+                prompt_version=arguments.prompt_version,
+                timeout_seconds=arguments.timeout,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            parser.error(str(error))
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 0
+
     try:
-        sampling_settings = json.loads(arguments.sampling_settings)
-        if not isinstance(sampling_settings, dict):
-            raise ValueError("sampling settings must be a JSON object")
+        sampling_settings = _sampling_settings(arguments.sampling_settings)
         all_configurations = load_configurations(arguments.configuration_file)
         requested_names = arguments.configurations or ["baseline"]
         unknown = [name for name in requested_names if name not in all_configurations]
@@ -218,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
         tasks = load_tasks(arguments.tasks)
         model_settings = ModelSettings(
             identifier=arguments.model,
+            revision=arguments.model_revision,
             base_url=arguments.base_url,
             quantization=arguments.quantization,
             context_limit=arguments.context_limit,
@@ -230,6 +314,22 @@ def main(argv: list[str] | None = None) -> int:
             if arguments.bcov_config_map is not None
             else {}
         )
+        if arguments.bcov_config_map is not None:
+            repository_root = Path(__file__).resolve().parents[1]
+            code_revision = resolve_clean_code_revision(repository_root)
+            receipt_path = (
+                arguments.bcov_config_map.expanduser()
+                .resolve()
+                .with_name("registration-receipt.json")
+            )
+            validate_registration_receipt(
+                receipt_path,
+                configuration_map=bcov_configuration_map,
+                configurations=configurations,
+                limits=shared_resource_limits(tasks),
+                model_settings=model_settings,
+                code_revision=code_revision,
+            )
         bcov_exporter = None
         if arguments.bcov_collector_url is not None:
             if not bcov_configuration_map:
@@ -256,3 +356,12 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"Benchmark results: {experiment_root}")
     return 0
+
+
+def _sampling_settings(value: str) -> dict[str, object]:
+    parsed = json.loads(value)
+    if not isinstance(parsed, dict):
+        raise ValueError(  # noqa: TRY004 - argparse reports command input as a value error.
+            "sampling settings must be a JSON object"
+        )
+    return parsed

@@ -20,6 +20,7 @@ DEFAULT_CONFIGURATION_FILE = Path(__file__).with_name("configurations.json")
 @dataclass(frozen=True, slots=True)
 class ModelSettings:
     identifier: str
+    revision: str | None = None
     base_url: str = "http://127.0.0.1:1234/v1"
     quantization: str | None = None
     context_limit: int | None = None
@@ -29,6 +30,8 @@ class ModelSettings:
     def __post_init__(self) -> None:
         if not self.identifier.strip():
             raise ValueError("Model identifier cannot be empty.")
+        if self.revision is not None and not self.revision.strip():
+            raise ValueError("Model revision cannot be empty when provided.")
         _validate_local_model_url(self.base_url)
         if self.context_limit is not None and (
             isinstance(self.context_limit, bool)
@@ -48,6 +51,7 @@ class ModelSettings:
     def as_dict(self) -> dict[str, object]:
         return {
             "identifier": self.identifier,
+            "revision": self.revision,
             "base_url": self.base_url,
             "quantization": self.quantization,
             "context_limit": self.context_limit,

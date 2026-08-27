@@ -3,5 +3,7 @@ __pycache__/
 *.save
 .venv/
 results/
+benchmark-data/
 .liveswebench-private/
+.bcov/
 secret.txt

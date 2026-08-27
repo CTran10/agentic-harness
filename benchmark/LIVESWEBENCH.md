@@ -46,11 +46,13 @@ The command exits `2` when a selected repository is missing a known required too
 printing a machine-readable receipt.
 
 On the 2026-08-27 readiness check for upstream commit
-`e9f4ac45a5a375b6143866cf4d33a56f71e13c8e`, this host was missing `cmake`, a Java 21 runtime, and
-`nvm`; the Docker CLI was installed but its daemon was unavailable. For the recommended first
-`json` pilot, install `cmake` and rerun the doctor with `--repo json`. Java 21 and `nvm` are needed
-before including `junit5`, `freeCodeCamp`, or `wagtail`; start Docker before selecting a task whose
-tests require it. Treat this as a snapshot and trust a fresh doctor receipt over this paragraph.
+`e9f4ac45a5a375b6143866cf4d33a56f71e13c8e`, this host had CMake 4.4.3 and Java 21 available.
+`nvm` was still missing and the Docker CLI could not reach its daemon. The checkout itself also had
+two untracked virtual-environment directories, `#/` and `recommended/`, so the strict doctor
+stopped before issuing a complete receipt. Remove or relocate those accidental directories, then
+rerun the doctor with `--repo json`. `nvm` is needed before including repositories that depend on
+it; start Docker before selecting a task whose tests require it. Treat this as a snapshot and trust
+a fresh doctor receipt over this paragraph.
 
 ## 3. List and select tasks
 
@@ -125,6 +127,7 @@ python -m benchmark run \
   --tasks /Users/calvin/Documents/local-agent/benchmark-data/liveswebench-pilot.json \
   --config baseline \
   --model qwen/qwen3-14b \
+  --model-revision REPLACE_WITH_EXACT_MODEL_ARTIFACT_REVISION \
   --base-url http://127.0.0.1:1234/v1 \
   --experiment-id liveswebench-pilot-baseline
 ```
@@ -147,25 +150,42 @@ runtime failure and can never become a verified success.
 
 ## 6. Enable bcov for the pilot
 
-Register one exact bcov configuration for each selected harness profile and create a JSON map:
+Commit the exact local-agent checkout first. Registration fails closed when tracked or untracked
+files are present, because a bcov configuration ID must not claim a commit that differs from the
+code being executed.
 
-```json
-{
-  "baseline": "sys_registered_baseline",
-  "context_only": "sys_registered_context_only",
-  "planning_only": "sys_registered_planning_only",
-  "verification_only": "sys_registered_verification_only",
-  "strong_prompt_only": "sys_registered_strong_prompt_only",
-  "context_plus_verification": "sys_registered_context_plus_verification",
-  "full": "sys_registered_full"
-}
+Register all seven profiles against the imported task's resource limits. Use the exact model
+artifact revision, quantization, context limit, temperature, and sampling settings that the run
+will use:
+
+```bash
+python -m benchmark bcov register \
+  --tasks /Users/calvin/Documents/local-agent/benchmark-data/liveswebench-pilot.json \
+  --bcov-executable /Users/calvin/Documents/ChatGPT/bcov/.venv/bin/bcov \
+  --bcov-project /Users/calvin/Documents/local-agent \
+  --output-dir /Users/calvin/Documents/local-agent/.liveswebench-private/bcov-registration-v1 \
+  --model qwen/qwen3-14b \
+  --model-revision REPLACE_WITH_EXACT_MODEL_ARTIFACT_REVISION \
+  --quantization REPLACE_WITH_EXACT_QUANTIZATION
 ```
+
+The command registers the exact system prompt and imports a bcov v2 identity for every profile. It
+hashes context policy, model request settings, fixed task-status instruction, and resource budgets;
+it also includes the exact tool schema and clean local-agent Git commit. It writes the directly
+consumable map to
+`.liveswebench-private/bcov-registration-v1/bcov-config-map.json` and a private registration
+receipt beside it. Reuse the same output directory only for an identical registration. Use a new
+output directory when the model or budgets change, and increment `--prompt-version` only when the
+registered prompt text changes. A run using this map validates the sibling receipt against the
+current clean commit and all behavior-affecting settings before preparing a task.
 
 Start the authenticated loopback collector with a stable secret held only in the environment:
 
 ```bash
 BCOV_INGEST_TOKEN='replace-with-at-least-32-random-characters' \
-/Users/calvin/Documents/ChatGPT/bcov/.venv/bin/bcov-server --no-open
+/Users/calvin/Documents/ChatGPT/bcov/.venv/bin/bcov-server \
+  --project /Users/calvin/Documents/local-agent \
+  --no-open
 ```
 
 Then repeat the one-task pilot with:
@@ -175,7 +195,10 @@ BCOV_INGEST_TOKEN='the-same-local-token' \
 python -m benchmark run \
   --tasks /Users/calvin/Documents/local-agent/benchmark-data/liveswebench-pilot.json \
   --config baseline \
-  --bcov-config-map /absolute/path/to/bcov-config-map.json \
+  --model qwen/qwen3-14b \
+  --model-revision REPLACE_WITH_EXACT_MODEL_ARTIFACT_REVISION \
+  --quantization REPLACE_WITH_EXACT_QUANTIZATION \
+  --bcov-config-map /Users/calvin/Documents/local-agent/.liveswebench-private/bcov-registration-v1/bcov-config-map.json \
   --bcov-collector-url http://127.0.0.1:7341/api/observations \
   --experiment-id liveswebench-pilot-observed
 ```
@@ -199,7 +222,10 @@ python -m benchmark run \
   --config strong_prompt_only \
   --config context_plus_verification \
   --config full \
-  --bcov-config-map /absolute/path/to/bcov-config-map.json \
+  --model qwen/qwen3-14b \
+  --model-revision REPLACE_WITH_EXACT_MODEL_ARTIFACT_REVISION \
+  --quantization REPLACE_WITH_EXACT_QUANTIZATION \
+  --bcov-config-map /Users/calvin/Documents/local-agent/.liveswebench-private/bcov-registration-v1/bcov-config-map.json \
   --bcov-collector-url http://127.0.0.1:7341/api/observations \
   --experiment-id liveswebench-ablation-01
 ```
