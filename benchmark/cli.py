@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from benchmark.analysis import analyze_results
 from benchmark.bcov_registration import (
     register_configurations,
     resolve_clean_code_revision,
@@ -38,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
-    run = commands.add_parser("run", help="run one task or task set sequentially")
+    run = commands.add_parser("run", help="run a controlled task/configuration matrix")
     run.add_argument("--tasks", type=Path, required=True)
     run.add_argument(
         "--configuration-file",
@@ -65,6 +66,26 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--results-dir", type=Path, default=Path("results"))
     run.add_argument("--experiment-id")
     run.add_argument(
+        "--replicates",
+        type=int,
+        default=1,
+        help="attempts per task/configuration pair (1-100; formal runs should set this)",
+    )
+    run.add_argument(
+        "--execution-order",
+        choices=("fixed", "randomized", "counterbalanced"),
+        default="counterbalanced",
+        help="run ordering policy (default: counterbalanced)",
+    )
+    run.add_argument(
+        "--execution-seed",
+        type=int,
+        default=0,
+        help="seed for scheduling and deterministic statistical resampling",
+    )
+    run.add_argument("--confidence-level", type=float, default=0.95)
+    run.add_argument("--bootstrap-samples", type=int, default=5_000)
+    run.add_argument(
         "--bcov-config-map",
         type=Path,
         help="JSON mapping from harness configuration names to registered bcov IDs",
@@ -82,6 +103,22 @@ def build_parser() -> argparse.ArgumentParser:
     summarize = commands.add_parser("summarize", help="rebuild summary metrics")
     summarize.add_argument("runs", type=Path)
     summarize.add_argument("--output", type=Path)
+
+    analyze = commands.add_parser(
+        "analyze",
+        help="derive task-clustered intervals and paired comparisons from runs.jsonl",
+    )
+    analyze.add_argument("runs", type=Path)
+    analyze.add_argument(
+        "--config",
+        action="append",
+        dest="configurations",
+        help="configuration order; repeat to define the comparison family",
+    )
+    analyze.add_argument("--confidence-level", type=float, default=0.95)
+    analyze.add_argument("--bootstrap-samples", type=int, default=5_000)
+    analyze.add_argument("--seed", type=int, default=0)
+    analyze.add_argument("--output", type=Path)
 
     bcov = commands.add_parser(
         "bcov",
@@ -191,8 +228,17 @@ def build_parser() -> argparse.ArgumentParser:
     import_tasks.add_argument("--setup-timeout", type=float, default=1800.0)
     import_tasks.add_argument("--grader-timeout", type=float, default=1800.0)
     import_tasks.add_argument("--import-timeout", type=float, default=1800.0)
-    import_tasks.add_argument("--blackbox-executable", type=Path)
-    import_tasks.add_argument("--blackbox-timeout", type=float, default=120.0)
+    import_tasks.add_argument(
+        "--blackbox-executable",
+        type=Path,
+        help="attach a schema-v1 Blackbox evidence bundle to every imported task",
+    )
+    import_tasks.add_argument(
+        "--blackbox-timeout",
+        type=float,
+        default=120.0,
+        help="total seconds for Blackbox cloning, snapshot ingestion, and evidence capture",
+    )
     import_tasks.add_argument("--max-model-turns", type=int, default=20)
     import_tasks.add_argument("--max-tool-calls", type=int, default=60)
     import_tasks.add_argument("--max-total-tokens", type=int, default=100_000)
@@ -206,6 +252,30 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.command == "summarize":
         summary = aggregate_results(read_runs(arguments.runs))
         payload = json.dumps(summary, indent=2, sort_keys=True) + "\n"
+        if arguments.output is None:
+            print(payload, end="")
+        else:
+            arguments.output.write_text(payload, encoding="utf-8")
+        return 0
+
+    if arguments.command == "analyze":
+        try:
+            rows = read_runs(arguments.runs)
+            configuration_order = _analysis_configuration_order(
+                arguments.runs,
+                rows,
+                explicit=arguments.configurations,
+            )
+            analysis = analyze_results(
+                rows,
+                configuration_order=configuration_order,
+                confidence_level=arguments.confidence_level,
+                bootstrap_samples=arguments.bootstrap_samples,
+                seed=arguments.seed,
+            )
+        except (OSError, RuntimeError, ValueError) as error:
+            parser.error(str(error))
+        payload = json.dumps(analysis, indent=2, sort_keys=True) + "\n"
         if arguments.output is None:
             print(payload, end="")
         else:
@@ -358,6 +428,11 @@ def main(argv: list[str] | None = None) -> int:
             tasks,
             configurations,
             experiment_id=arguments.experiment_id,
+            replicates=arguments.replicates,
+            execution_order=arguments.execution_order,
+            execution_seed=arguments.execution_seed,
+            confidence_level=arguments.confidence_level,
+            bootstrap_samples=arguments.bootstrap_samples,
         )
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
@@ -373,6 +448,38 @@ def _sampling_settings(value: str) -> dict[str, object]:
             "sampling settings must be a JSON object"
         )
     return parsed
+
+
+def _analysis_configuration_order(
+    runs_path: Path,
+    rows: list[dict[str, object]],
+    *,
+    explicit: list[str] | None,
+) -> list[str]:
+    if explicit:
+        return explicit
+
+    manifest_path = runs_path.expanduser().resolve().with_name("manifest.json")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        manifest = None
+    if isinstance(manifest, dict) and isinstance(manifest.get("configurations"), list):
+        names = [
+            item.get("name")
+            for item in manifest["configurations"]
+            if isinstance(item, dict)
+        ]
+        if names and all(isinstance(name, str) and name for name in names):
+            return names
+
+    return list(
+        dict.fromkeys(
+            str(row["configuration"])
+            for row in rows
+            if isinstance(row.get("configuration"), str)
+        )
+    )
 
 
 def _registration_limits(arguments: argparse.Namespace) -> ResourceLimits:

@@ -76,11 +76,26 @@ python -m benchmark run \
   --config verification_only \
   --config strong_prompt_only \
   --config context_plus_verification \
-  --config full
+  --config full \
+  --replicates 7 \
+  --execution-order counterbalanced \
+  --execution-seed 1729
 ```
 
 The seven built-in profiles live in `benchmark/configurations.json`. A different declarative file
 can be selected with `--configuration-file`; no source edit is needed between runs.
+
+`--replicates` is intentionally `1` by default so a smoke test cannot accidentally become a large
+model job. Formal runs should set it explicitly. `counterbalanced` is the default order: it
+randomizes a base profile order per task, rotates that order between replicates, and randomizes task
+order within each replicate. With seven profiles, 7 or 14 replicates forms one or two complete
+position-balanced blocks. The exact assignment list and seed are written to `schedule.json`.
+
+Prefer more independent tasks over many repeats of a small task set. Use one replicate for plumbing,
+three for an exploratory matrix, and seven for an initial position-balanced study. Move to 14 only
+when the seven-replicate task-clustered intervals remain too wide for the decision. Fifty replicates
+is useful for a targeted noise study, not as the default seven-profile experiment. Total model runs
+are `tasks x configurations x replicates`.
 
 Benchmark mode requires the OpenAI-compatible server to return per-call token usage. A response
 without usage ends that run as a runtime failure instead of recording misleading zero-token data.
@@ -96,31 +111,49 @@ full matrix commands.
 
 ## Blackbox evidence
 
-Blackbox reports what changed and, when configured with snapshots and traces, what behavior was
-observed. It does not decide whether that behavior is correct, so it belongs in `evidence_commands`
-rather than `verifier`:
+Blackbox reports what changed and, when traces are available, what behavior was observed. It does
+not decide whether that behavior is correct, so it belongs in `evidence_commands` rather than
+`verifier`. The LiveSWEBench importer generates a command with this shape:
 
 ```json
 {
-  "id": "blackbox-changes",
+  "id": "blackbox-evidence",
   "command": [
-    "blackbox",
-    "changes",
-    "HEAD..WORKTREE",
+    "<liveswebench-python>",
+    "<local-agent>/benchmark/blackbox_runtime.py",
+    "--blackbox-executable",
+    "<blackbox-executable>",
     "--repository",
     "{workspace}",
-    "--json"
+    "--artifacts",
+    "{artifacts}",
+    "--run-id",
+    "{run_id}",
+    "--timeout-seconds",
+    "120"
   ],
-  "timeout_seconds": 60,
+  "timeout_seconds": 125,
   "required": false
 }
 ```
 
-The output is stored under `artifacts/<run_id>/evidence-blackbox-changes.txt`. A task-specific
-wrapper may turn an explicit Blackbox assertion into a hidden verifier, but a successful Blackbox
-analysis process is not itself a passing task. Evidence commands run on an isolated copy of the
-post-agent workspace captured before the hidden verifier, so verifier side effects cannot alter
-the evidence Blackbox sees.
+The wrapper creates a disposable clone, ingests the baseline and captured candidate as immutable
+Python snapshots, and then calls `blackbox evidence HEAD..WORKTREE` with the benchmark `run_id`.
+Python is explicit because Blackbox's deeper impact and Git-origin evidence are currently
+Python-specific. The wrapper validates the schema, run identity, patch digest, bundle digest,
+infrastructure-failure exit semantics, canonical JSON, one-megabyte limit, and path redaction before
+forwarding the bundle.
+
+Each run retains the raw bundle at
+`artifacts/<run_id>/evidence-blackbox-evidence.txt`, the per-run snapshot database at
+`blackbox-evidence.sqlite3`, baseline and candidate ingestion logs, and a separate evidence stderr
+log. Evidence capture uses the candidate patch recorded before the hidden verifier, so verifier side
+effects cannot alter the evidence Blackbox sees. Trace and replay sections remain explicitly empty
+unless task-specific trace fixtures are added later.
+
+A successful Blackbox process is not a passing task. Blackbox findings remain supporting evidence;
+only the external task verifier decides correctness. This gives each benchmark row auditable
+semantic context without letting static predictions become ground truth.
 
 ## bcov observability
 
@@ -181,8 +214,10 @@ commands, or grader output. `runs.jsonl` remains the authoritative full benchmar
 ```text
 results/<experiment_id>/
 ├── manifest.json
+├── schedule.json
 ├── runs.jsonl
 ├── summary.json
+├── analysis.json
 └── artifacts/<run_id>/
     ├── events.jsonl
     ├── final-answer.txt
@@ -190,10 +225,35 @@ results/<experiment_id>/
     ├── setup.txt
     ├── working-tree-status.txt
     ├── external-verifier.txt
+    ├── evidence-blackbox-evidence.txt
+    ├── blackbox-evidence.sqlite3
+    ├── blackbox-ingest-baseline.txt
+    ├── blackbox-ingest-candidate.txt
+    ├── blackbox-evidence.stderr.txt
     └── evidence-*.txt
 ```
 
-`summary.json` includes verified success, completion, false success, tokens, timing, model/tool
-interaction counts, peak-memory distribution, and structured failure counts overall and by
-configuration. On Apple Silicon, peak memory is sampled as host-used unified memory; it is useful
-for controlled same-machine comparisons but still includes unrelated host activity.
+`runs.jsonl` is the canonical raw data. `summary.json` contains descriptive rates, tokens, agent
+timing, whole-run timing, external-command timing, phase timing, model/tool interaction counts,
+memory distributions, and structured failures. `analysis.json` contains Wilson intervals, equal-
+task-weighted rates, task-cluster bootstrap intervals, paired configuration effects, exact sign
+tests, and Holm-adjusted comparison-family p-values. It can be regenerated without rerunning a
+model:
+
+```bash
+python -m benchmark analyze results/<experiment_id>/runs.jsonl \
+  --seed 1729 \
+  --output results/<experiment_id>/analysis.json
+```
+
+The result manifest records SHA-256 digests for the raw and derived output files, and every run row
+records the captured candidate patch digest. These receipts detect later result or patch changes;
+they do not independently validate the task outcome.
+
+`wall_clock_time` remains agent-only for compatibility. `total_run_wall_clock_time` spans workspace
+preparation through observability; `external_command_wall_clock_time` sums controlled setup,
+grader, and evidence commands; `phase_timings` exposes the remaining boundaries. On Apple Silicon,
+the `memory` object records absolute host-used unified-memory bytes at agent start, peak, and end,
+the separately analyzed peak increase over start, and total host memory. This includes the model
+server and unrelated host activity, so it supports controlled same-machine comparison but is not
+model-only allocation.

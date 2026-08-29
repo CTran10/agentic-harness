@@ -91,11 +91,14 @@ def expand_command(
     *,
     workspace: Path,
     artifacts: Path,
+    run_id: str | None = None,
 ) -> tuple[str, ...]:
     replacements = {
         "{workspace}": str(workspace),
         "{artifacts}": str(artifacts),
     }
+    if run_id is not None:
+        replacements["{run_id}"] = run_id
     expanded: list[str] = []
     for argument in command:
         value = argument

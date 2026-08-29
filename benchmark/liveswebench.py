@@ -12,9 +12,12 @@ from typing import Any
 from benchmark.process import ProcessResult, run_bounded_command
 from harness import ResourceLimits
 
-_ADAPTER_SCHEMA_VERSION = 1
+_ADAPTER_SCHEMA_VERSION = 2
+_BLACKBOX_EVIDENCE_SCHEMA_VERSION = 1
+_BLACKBOX_RUNTIME_GRACE_SECONDS = 5.0
 _MAX_EXPORT_BYTES = 10 * 1024 * 1024
 _RUNTIME = Path(__file__).with_name("liveswebench_runtime.py").resolve()
+_BLACKBOX_RUNTIME = Path(__file__).with_name("blackbox_runtime.py").resolve()
 _SELECTOR = re.compile(r"^(?P<repo>[A-Za-z0-9_.-]+):(?P<task>[1-9][0-9]*)$")
 _PUBLIC_TASK_FIELDS = {
     "agent_prompt",
@@ -170,6 +173,9 @@ def import_liveswebench_tasks(
         "liveswebench_commit": liveswebench_commit,
         "gpu_tasks": gpu_tasks,
         "blackbox_enabled": blackbox is not None,
+        "blackbox_evidence_schema_version": (
+            _BLACKBOX_EVIDENCE_SCHEMA_VERSION if blackbox is not None else None
+        ),
     }
 
 
@@ -335,16 +341,24 @@ def _task_document(
         if blackbox_executable is not None:
             evidence_commands.append(
                 {
-                    "id": "blackbox-changes",
+                    "id": "blackbox-evidence",
                     "command": [
+                        str(liveswebench_python),
+                        str(_BLACKBOX_RUNTIME),
+                        "--blackbox-executable",
                         str(blackbox_executable),
-                        "changes",
-                        "HEAD..WORKTREE",
                         "--repository",
                         "{workspace}",
-                        "--json",
+                        "--artifacts",
+                        "{artifacts}",
+                        "--run-id",
+                        "{run_id}",
+                        "--timeout-seconds",
+                        str(blackbox_timeout_seconds),
                     ],
-                    "timeout_seconds": blackbox_timeout_seconds,
+                    "timeout_seconds": (
+                        blackbox_timeout_seconds + _BLACKBOX_RUNTIME_GRACE_SECONDS
+                    ),
                     "required": False,
                     "infrastructure_exit_codes": [2],
                 }
@@ -419,6 +433,8 @@ def _installation(root: str | Path, python: str | Path) -> tuple[Path, Path]:
         )
     if not _RUNTIME.is_file():
         raise RuntimeError(f"LiveSWEBench adapter runtime is missing: {_RUNTIME}")
+    if not _BLACKBOX_RUNTIME.is_file():
+        raise RuntimeError(f"Blackbox adapter runtime is missing: {_BLACKBOX_RUNTIME}")
     return liveswebench_root, liveswebench_python
 
 

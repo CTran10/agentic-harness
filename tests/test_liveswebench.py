@@ -12,6 +12,10 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch as mock_patch
 
+from benchmark.blackbox_runtime import (
+    BlackboxRuntimeError,
+    capture_blackbox_evidence,
+)
 from benchmark.cli import main as benchmark_main
 from benchmark.config import ModelSettings
 from benchmark.liveswebench import (
@@ -44,6 +48,28 @@ class _FakeModel:
 
 
 class LiveSWEBenchAdapterTests(unittest.TestCase):
+    def test_blackbox_runtime_rejects_wrong_run_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repository = _repository(root / "repository")
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            (artifacts / "patch.diff").write_bytes(b"")
+            blackbox_executable = _fake_blackbox(
+                root / "fake-blackbox",
+                expected_value=None,
+                emitted_run_id="different-run",
+            )
+
+            with self.assertRaisesRegex(BlackboxRuntimeError, "run_id"):
+                capture_blackbox_evidence(
+                    blackbox_executable=blackbox_executable,
+                    repository=repository,
+                    artifacts=artifacts,
+                    run_id="expected-run",
+                    timeout_seconds=30,
+                )
+
     def test_doctor_cli_returns_receipt_status(self) -> None:
         receipt = {"schema_version": 1, "status": "error"}
         with (
@@ -67,6 +93,7 @@ class LiveSWEBenchAdapterTests(unittest.TestCase):
     def test_adapter_imports_and_grades_without_public_hidden_data(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            blackbox_executable = _fake_blackbox(root / "fake-blackbox")
             repository = root / "task-repository"
             repository.mkdir()
             _git(repository, "init", "-q")
@@ -120,6 +147,7 @@ raise SystemExit(0 if valid else 1)
                 python=sys.executable,
                 selections=("demo:1",),
                 output=task_file,
+                blackbox_executable=blackbox_executable,
             )
             public_text = task_file.read_text(encoding="utf-8")
             grader_cache = Path(str(receipt["grader_cache"]))
@@ -128,6 +156,8 @@ raise SystemExit(0 if valid else 1)
             self.assertNotIn("GOLD_SECRET_SENTINEL", public_text)
             self.assertNotIn(".dependency-ready", public_text)
             self.assertIn(".dependency-ready", grader_cache.read_text(encoding="utf-8"))
+            self.assertTrue(receipt["blackbox_enabled"])
+            self.assertEqual(receipt["blackbox_evidence_schema_version"], 1)
             if os.name == "posix":
                 self.assertEqual(
                     stat.S_IMODE(grader_cache.stat().st_mode),
@@ -138,6 +168,8 @@ raise SystemExit(0 if valid else 1)
             self.assertIsNotNone(task.setup)
             self.assertEqual(task.verifier.infrastructure_exit_codes, (2,))
             self.assertEqual(task.metadata["task_type"], "agent")
+            self.assertEqual(task.evidence_commands[0].id, "blackbox-evidence")
+            self.assertIn("{run_id}", task.evidence_commands[0].command)
             grader_fingerprint = str(task.metadata["grader_fingerprint"])
             self.assertEqual(len(grader_fingerprint), 64)
             self.assertIn(
@@ -176,6 +208,15 @@ raise SystemExit(0 if valid else 1)
             self.assertTrue(row["latest_tests_passed"])
             self.assertTrue((artifacts / "liveswebench-visible-tests.log").is_file())
             self.assertTrue((artifacts / "liveswebench-hidden-tests.log").is_file())
+            evidence = json.loads(
+                (artifacts / "evidence-blackbox-evidence.txt").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(evidence["schema_version"], 1)
+            self.assertEqual(evidence["run"]["run_id"], row["run_id"])
+            self.assertEqual(row["evidence_commands"][0]["status"], "passed")
+            self.assertTrue((artifacts / "blackbox-evidence.sqlite3").is_file())
             self.assertNotIn(
                 ".dependency-ready",
                 (artifacts / "patch.diff").read_text(encoding="utf-8"),
@@ -420,6 +461,66 @@ def run_tests(task, out_file):
     )
     _git(root, "init", "-q")
     _commit(root, "fake LiveSWEBench")
+
+
+def _fake_blackbox(
+    path: Path,
+    *,
+    expected_value: str | None = "new\n",
+    emitted_run_id: str | None = None,
+) -> Path:
+    path.write_text(
+        f"""#!{sys.executable}
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+arguments = sys.argv[1:]
+database = Path(arguments[arguments.index("--database") + 1])
+if arguments[0] == "ingest":
+    version = arguments[arguments.index("--version") + 1]
+    languages = [
+        arguments[index + 1]
+        for index, value in enumerate(arguments)
+        if value == "--language"
+    ]
+    if languages != ["python"]:
+        raise SystemExit(2)
+    existing = database.read_text(encoding="utf-8") if database.exists() else ""
+    database.write_text(existing + version + "\\n", encoding="utf-8")
+    print(json.dumps({{"schema_version": 1, "version": version}}))
+    raise SystemExit(0)
+
+if arguments[0] != "evidence":
+    raise SystemExit(2)
+repository = Path(arguments[arguments.index("--repository") + 1])
+run_id = arguments[arguments.index("--run-id") + 1]
+expected_value = {expected_value!r}
+if (
+    expected_value is not None
+    and repository.joinpath("value.txt").read_text(encoding="utf-8") != expected_value
+):
+    raise SystemExit(2)
+if database.read_text(encoding="utf-8").splitlines() != ["baseline", "candidate"]:
+    raise SystemExit(2)
+emitted_run_id = {emitted_run_id!r}
+document = {{
+    "schema_version": 1,
+    "run": {{
+        "run_id": emitted_run_id if emitted_run_id is not None else run_id,
+        "candidate_patch_digest": "sha256:" + "a" * 64,
+    }},
+    "infrastructure_failures": [],
+}}
+canonical = json.dumps(document, separators=(",", ":"), sort_keys=True).encode()
+document["bundle_digest"] = "sha256:" + hashlib.sha256(canonical).hexdigest()
+print(json.dumps(document, separators=(",", ":"), sort_keys=True))
+""",
+        encoding="utf-8",
+    )
+    path.chmod(0o700)
+    return path
 
 
 def _repository(root: Path) -> Path:

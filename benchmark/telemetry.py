@@ -20,8 +20,12 @@ MemoryReader = Callable[[], int | None]
 class PeakMemorySampler:
     interval_seconds: float = 0.5
     reader: MemoryReader | None = None
+    start_memory: int | None = None
     peak_memory: int | None = None
+    end_memory: int | None = None
+    total_memory: int | None = field(init=False, default=None)
     source: str = field(init=False, default="process_peak_rss")
+    scope: str = field(init=False, default="benchmark_process")
     _stop: threading.Event = field(init=False, default_factory=threading.Event)
     _thread: threading.Thread | None = field(init=False, default=None)
 
@@ -29,9 +33,10 @@ class PeakMemorySampler:
         if self.interval_seconds <= 0:
             raise ValueError("Memory sampling interval must be positive.")
         if self.reader is None:
-            self.reader, self.source = _host_memory_reader()
+            self.reader, self.source, self.total_memory = _host_memory_reader()
         else:
             self.source = "injected_memory_reader"
+        self.scope = _memory_scope(self.source)
 
     def start(self) -> None:
         self._sample()
@@ -55,6 +60,21 @@ class PeakMemorySampler:
     def __exit__(self, *_args: object) -> None:
         self.stop()
 
+    def as_dict(self) -> dict[str, object]:
+        increase = None
+        if self.start_memory is not None and self.peak_memory is not None:
+            increase = max(0, self.peak_memory - self.start_memory)
+        return {
+            "source": self.source,
+            "scope": self.scope,
+            "unit": "bytes",
+            "start_bytes": self.start_memory,
+            "peak_bytes": self.peak_memory,
+            "end_bytes": self.end_memory,
+            "peak_above_start_bytes": increase,
+            "host_total_bytes": self.total_memory,
+        }
+
     def _run(self) -> None:
         while not self._stop.wait(self.interval_seconds):
             self._sample()
@@ -66,18 +86,33 @@ class PeakMemorySampler:
         except (OSError, ValueError, subprocess.SubprocessError):
             return
         if value is not None and value >= 0:
+            if self.start_memory is None:
+                self.start_memory = value
+            self.end_memory = value
             self.peak_memory = max(self.peak_memory or 0, value)
 
 
-def _host_memory_reader() -> tuple[MemoryReader, str]:
+def _host_memory_reader() -> tuple[MemoryReader, str, int | None]:
     system = platform.system()
     if system == "Darwin":
         total = _darwin_total_memory()
         if total is not None:
-            return lambda: _darwin_used_memory(total), "host_used_unified_memory"
+            return (
+                lambda: _darwin_used_memory(total),
+                "host_used_unified_memory",
+                total,
+            )
     if system == "Linux" and os.path.isfile("/proc/meminfo"):
-        return _linux_used_memory, "host_used_memory"
-    return _process_peak_memory, "process_peak_rss"
+        return _linux_used_memory, "host_used_memory", _linux_total_memory()
+    return _process_peak_memory, "process_peak_rss", None
+
+
+def _memory_scope(source: str) -> str:
+    if source.startswith("host_"):
+        return "host"
+    if source == "process_peak_rss":
+        return "benchmark_process"
+    return "injected"
 
 
 def _darwin_total_memory() -> int | None:
@@ -121,6 +156,17 @@ def _darwin_used_memory(total: int) -> int | None:
 
 
 def _linux_used_memory() -> int | None:
+    values = _linux_memory_values()
+    if "MemTotal" not in values or "MemAvailable" not in values:
+        return None
+    return values["MemTotal"] - values["MemAvailable"]
+
+
+def _linux_total_memory() -> int | None:
+    return _linux_memory_values().get("MemTotal")
+
+
+def _linux_memory_values() -> dict[str, int]:
     values: dict[str, int] = {}
     with open("/proc/meminfo", encoding="utf-8") as source:
         for line in source:
@@ -128,9 +174,7 @@ def _linux_used_memory() -> int | None:
             pieces = raw_value.strip().split()
             if pieces and pieces[0].isdigit():
                 values[name] = int(pieces[0]) * 1024
-    if "MemTotal" not in values or "MemAvailable" not in values:
-        return None
-    return values["MemTotal"] - values["MemAvailable"]
+    return values
 
 
 def _process_peak_memory() -> int:

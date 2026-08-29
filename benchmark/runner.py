@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -13,11 +14,18 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
+from benchmark.analysis import analyze_results
 from benchmark.config import ModelSettings
 from benchmark.integrations import BcovExporter, build_bcov_observation
 from benchmark.process import ProcessResult, expand_command, run_bounded_command
+from benchmark.schedule import (
+    ExecutionOrder,
+    RunAssignment,
+    build_execution_schedule,
+)
 from benchmark.summary import aggregate_results
 from benchmark.tasks import BenchmarkTask, CommandSpec
 from benchmark.telemetry import PeakMemorySampler
@@ -62,6 +70,11 @@ class ExperimentRunner:
         configurations: Sequence[HarnessConfiguration],
         *,
         experiment_id: str | None = None,
+        replicates: int = 1,
+        execution_order: ExecutionOrder = "counterbalanced",
+        execution_seed: int = 0,
+        confidence_level: float = 0.95,
+        bootstrap_samples: int = 5_000,
     ) -> Path:
         if not tasks:
             raise ValueError("At least one benchmark task is required.")
@@ -73,6 +86,21 @@ class ExperimentRunner:
         configuration_names = [configuration.name for configuration in configurations]
         if len(set(configuration_names)) != len(configuration_names):
             raise ValueError("Harness configurations must be unique within one experiment.")
+        schedule = build_execution_schedule(
+            tasks,
+            configurations,
+            replicates=replicates,
+            order=execution_order,
+            seed=execution_seed,
+        )
+        # Validate analysis settings before creating a result directory or running a model.
+        analyze_results(
+            [],
+            configuration_order=configuration_names,
+            confidence_level=confidence_level,
+            bootstrap_samples=bootstrap_samples,
+            seed=execution_seed,
+        )
 
         identifier = experiment_id or _new_experiment_id()
         if not _EXPERIMENT_ID.fullmatch(identifier):
@@ -84,7 +112,20 @@ class ExperimentRunner:
         artifacts_root.mkdir(mode=0o700)
         runs_path = experiment_root / "runs.jsonl"
         summary_path = experiment_root / "summary.json"
+        analysis_path = experiment_root / "analysis.json"
         manifest_path = experiment_root / "manifest.json"
+        schedule_path = experiment_root / "schedule.json"
+
+        schedule_payload = {
+            "schema_version": 1,
+            "order": execution_order,
+            "seed": execution_seed,
+            "replicates": replicates,
+            "scheduled_run_count": len(schedule),
+            "assignments": [assignment.as_dict() for assignment in schedule],
+        }
+        _atomic_json(schedule_path, schedule_payload)
+        schedule_sha256 = _file_sha256(schedule_path)
 
         started_at = _utc_now()
         manifest = self._manifest(
@@ -92,35 +133,60 @@ class ExperimentRunner:
             started_at,
             tasks,
             configurations,
+            schedule_payload=schedule_payload,
+            schedule_sha256=schedule_sha256,
+            confidence_level=confidence_level,
+            bootstrap_samples=bootstrap_samples,
         )
         _atomic_json(manifest_path, manifest)
 
         model = self.model_factory(self.model_settings)
         rows: list[dict[str, Any]] = []
-        for task in tasks:
-            for configuration in configurations:
-                row = self._run_once(
-                    task,
-                    configuration,
-                    model,
-                    artifacts_root,
-                )
-                _append_json_line(runs_path, row)
-                rows.append(row)
-                _atomic_json(summary_path, aggregate_results(rows))
+        for assignment in schedule:
+            row = self._run_once(
+                assignment,
+                model,
+                artifacts_root,
+            )
+            _append_json_line(runs_path, row)
+            rows.append(row)
+            _atomic_json(summary_path, aggregate_results(rows))
+
+        analysis = analyze_results(
+            rows,
+            configuration_order=configuration_names,
+            confidence_level=confidence_level,
+            bootstrap_samples=bootstrap_samples,
+            seed=execution_seed,
+        )
+        _atomic_json(analysis_path, analysis)
 
         manifest["completed_at"] = _utc_now()
         manifest["run_count"] = len(rows)
+        manifest["outputs"] = {
+            "schedule": {"path": "schedule.json", "sha256": schedule_sha256},
+            "runs": {"path": "runs.jsonl", "sha256": _file_sha256(runs_path)},
+            "summary": {
+                "path": "summary.json",
+                "sha256": _file_sha256(summary_path),
+            },
+            "analysis": {
+                "path": "analysis.json",
+                "sha256": _file_sha256(analysis_path),
+            },
+        }
         _atomic_json(manifest_path, manifest)
         return experiment_root
 
     def _run_once(
         self,
-        task: BenchmarkTask,
-        configuration: HarnessConfiguration,
+        assignment: RunAssignment,
         model: Any,
         artifacts_root: Path,
     ) -> dict[str, Any]:
+        task = assignment.task
+        configuration = assignment.configuration
+        run_started = monotonic()
         run_id = f"run_{uuid.uuid4().hex}"
         occurred_at = _utc_now()
         run_artifacts = artifacts_root / run_id
@@ -133,6 +199,27 @@ class ExperimentRunner:
         agent_result = _failed_agent_result("Task workspace was not prepared.")
         peak_memory: int | None = None
         peak_memory_source = "unavailable"
+        memory: dict[str, object] = {
+            "source": "unavailable",
+            "scope": "unavailable",
+            "unit": "bytes",
+            "sampling_window": "agent",
+            "start_bytes": None,
+            "peak_bytes": None,
+            "end_bytes": None,
+            "peak_above_start_bytes": None,
+            "host_total_bytes": None,
+        }
+        phase_timings = {
+            "workspace_preparation": 0.0,
+            "setup": 0.0,
+            "agent": 0.0,
+            "artifact_capture": 0.0,
+            "evidence_workspace_preparation": 0.0,
+            "grader": 0.0,
+            "evidence": 0.0,
+            "observability": 0.0,
+        }
         preparation_error: str | None = None
         execution_error: str | None = None
         artifact_errors: list[str] = []
@@ -140,38 +227,49 @@ class ExperimentRunner:
         with tempfile.TemporaryDirectory(prefix=f"local-agent-{run_id}-") as temporary:
             workspace = Path(temporary) / "workspace"
             try:
-                prepared_revision = _prepare_workspace(
-                    task.repository,
-                    task.revision,
-                    workspace,
-                )
-                if task.setup is not None:
-                    setup_result = _run_spec(
-                        task.setup,
-                        workspace=workspace,
-                        artifacts=run_artifacts,
-                        output_name="setup.txt",
-                    )
-                    if setup_result.status != "passed":
-                        raise RuntimeError(
-                            f"Setup command {task.setup.id!r} ended with "
-                            f"status {setup_result.status!r}."
-                        )
-                    setup_changes = _git_output(
+                phase_started = monotonic()
+                try:
+                    prepared_revision = _prepare_workspace(
+                        task.repository,
+                        task.revision,
                         workspace,
-                        "status",
-                        "--porcelain",
-                        "--untracked-files=all",
                     )
-                    if setup_changes:
-                        raise RuntimeError(
-                            "Task setup changed version-controlled workspace state: "
-                            f"{setup_changes[:300]}"
+                finally:
+                    phase_timings["workspace_preparation"] = (
+                        monotonic() - phase_started
+                    )
+                if task.setup is not None:
+                    phase_started = monotonic()
+                    try:
+                        setup_result = _run_spec(
+                            task.setup,
+                            workspace=workspace,
+                            artifacts=run_artifacts,
+                            output_name="setup.txt",
                         )
+                        if setup_result.status != "passed":
+                            raise RuntimeError(
+                                f"Setup command {task.setup.id!r} ended with "
+                                f"status {setup_result.status!r}."
+                            )
+                        setup_changes = _git_output(
+                            workspace,
+                            "status",
+                            "--porcelain",
+                            "--untracked-files=all",
+                        )
+                        if setup_changes:
+                            raise RuntimeError(
+                                "Task setup changed version-controlled workspace state: "
+                                f"{setup_changes[:300]}"
+                            )
+                    finally:
+                        phase_timings["setup"] = monotonic() - phase_started
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 preparation_error = str(error)[:500]
             else:
                 sampler = PeakMemorySampler()
+                phase_started = monotonic()
                 try:
                     sampler.start()
                     agent_result = AgentRunner(
@@ -191,9 +289,15 @@ class ExperimentRunner:
                     agent_result = _failed_agent_result(str(error)[:500])
                 finally:
                     sampler.stop()
+                    phase_timings["agent"] = monotonic() - phase_started
                     peak_memory = sampler.peak_memory
                     peak_memory_source = sampler.source
+                    memory = {
+                        **sampler.as_dict(),
+                        "sampling_window": "agent",
+                    }
 
+                phase_started = monotonic()
                 try:
                     _write_agent_artifacts(run_artifacts, agent_result)
                 except OSError as error:
@@ -202,12 +306,15 @@ class ExperimentRunner:
                     _capture_repository_state(workspace, run_artifacts)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                     artifact_errors.append(f"repository capture: {str(error)[:300]}")
+                finally:
+                    phase_timings["artifact_capture"] = monotonic() - phase_started
 
                 evidence_workspace: Path | None = None
                 if artifact_errors:
                     execution_error = "Required benchmark artifact capture failed."
                 elif task.evidence_commands:
                     candidate = Path(temporary) / "evidence-workspace"
+                    phase_started = monotonic()
                     try:
                         _prepare_evidence_workspace(
                             task.repository,
@@ -219,15 +326,24 @@ class ExperimentRunner:
                         artifact_errors.append(f"evidence workspace: {str(error)[:300]}")
                     else:
                         evidence_workspace = candidate
+                    finally:
+                        phase_timings["evidence_workspace_preparation"] = (
+                            monotonic() - phase_started
+                        )
 
                 if execution_error is None:
-                    grader_result = _run_spec(
-                        task.verifier,
-                        workspace=workspace,
-                        artifacts=run_artifacts,
-                        output_name="external-verifier.txt",
-                    )
+                    phase_started = monotonic()
+                    try:
+                        grader_result = _run_spec(
+                            task.verifier,
+                            workspace=workspace,
+                            artifacts=run_artifacts,
+                            output_name="external-verifier.txt",
+                        )
+                    finally:
+                        phase_timings["grader"] = monotonic() - phase_started
 
+                phase_started = monotonic()
                 for command in task.evidence_commands:
                     if evidence_workspace is None:
                         result = _unavailable_evidence_result(
@@ -239,6 +355,7 @@ class ExperimentRunner:
                             workspace=evidence_workspace,
                             artifacts=run_artifacts,
                             output_name=f"evidence-{command.id}.txt",
+                            run_id=run_id,
                         )
                     evidence_results.append(
                         {
@@ -247,6 +364,7 @@ class ExperimentRunner:
                             **result.as_dict(),
                         }
                     )
+                phase_timings["evidence"] = monotonic() - phase_started
 
         grader_error = preparation_error is None and execution_error is None and (
             grader_result is None or grader_result.status in {"error", "timeout"}
@@ -268,26 +386,41 @@ class ExperimentRunner:
             execution_error=execution_error,
         )
 
+        phase_started = monotonic()
         try:
-            observability = self._observe(
-                run_id=run_id,
-                occurred_at=occurred_at,
-                configuration=configuration,
-                agent_result=agent_result,
-                run_artifacts=run_artifacts,
-                verified_success=verified_success,
-                false_success=false_success,
-                failure_category=failure_category,
-                peak_memory_bytes=peak_memory,
-            )
-        except (OSError, ValueError, KeyError) as error:
-            observability = {
-                "status": "error",
-                "reason": f"Observation export failed: {str(error)[:300]}",
-            }
+            try:
+                observability = self._observe(
+                    run_id=run_id,
+                    occurred_at=occurred_at,
+                    configuration=configuration,
+                    agent_result=agent_result,
+                    run_artifacts=run_artifacts,
+                    verified_success=verified_success,
+                    false_success=false_success,
+                    failure_category=failure_category,
+                    peak_memory_bytes=peak_memory,
+                )
+            except (OSError, ValueError, KeyError) as error:
+                observability = {
+                    "status": "error",
+                    "reason": f"Observation export failed: {str(error)[:300]}",
+                }
+        finally:
+            phase_timings["observability"] = monotonic() - phase_started
 
         telemetry = agent_result.telemetry.as_dict()
+        external_command_time = sum(
+            result.duration_seconds
+            for result in (setup_result, grader_result)
+            if result is not None
+        ) + sum(
+            float(result.get("duration_seconds", 0.0)) for result in evidence_results
+        )
         return {
+            "schema_version": 2,
+            "sequence": assignment.sequence,
+            "replicate": assignment.replicate,
+            "configuration_position": assignment.configuration_position,
             "task_id": task.id,
             "configuration": configuration.name,
             "model": self.model_settings.identifier,
@@ -299,6 +432,11 @@ class ExperimentRunner:
             **telemetry,
             "peak_memory": peak_memory,
             "peak_memory_source": peak_memory_source,
+            "peak_memory_above_start": memory["peak_above_start_bytes"],
+            "memory": memory,
+            "total_run_wall_clock_time": monotonic() - run_started,
+            "external_command_wall_clock_time": external_command_time,
+            "phase_timings": phase_timings,
             "termination_reason": agent_result.termination_reason,
             "failure_category": failure_category,
             "agent_error": agent_result.error,
@@ -315,7 +453,9 @@ class ExperimentRunner:
             "benchmark_version": task.benchmark_version,
             "task_metadata": task.metadata,
             "prepared_revision": prepared_revision,
+            "patch_sha256": _optional_file_sha256(run_artifacts / "patch.diff"),
             "started_at": occurred_at,
+            "completed_at": _utc_now(),
             "artifacts": str(run_artifacts),
         }
 
@@ -369,17 +509,38 @@ class ExperimentRunner:
         started_at: str,
         tasks: Sequence[BenchmarkTask],
         configurations: Sequence[HarnessConfiguration],
+        *,
+        schedule_payload: dict[str, object],
+        schedule_sha256: str,
+        confidence_level: float,
+        bootstrap_samples: int,
     ) -> dict[str, object]:
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "experiment_id": experiment_id,
             "started_at": started_at,
             "completed_at": None,
             "run_count": 0,
-            "execution": "sequential",
+            "execution": {
+                "mode": "sequential",
+                "order": schedule_payload["order"],
+                "seed": schedule_payload["seed"],
+                "replicates": schedule_payload["replicates"],
+                "scheduled_run_count": schedule_payload["scheduled_run_count"],
+                "schedule_path": "schedule.json",
+                "schedule_sha256": schedule_sha256,
+            },
             "primary_metric": "verified_pass_at_1",
+            "analysis": {
+                "path": "analysis.json",
+                "unit_of_generalization": "task",
+                "confidence_level": confidence_level,
+                "bootstrap_samples": bootstrap_samples,
+                "seed": schedule_payload["seed"],
+            },
             "model": self.model_settings.as_dict(),
             "harness_git_commit": _git_commit(Path(__file__).resolve().parents[1]),
+            "harness_git_clean": _git_clean(Path(__file__).resolve().parents[1]),
             "runtime": _runtime_versions(),
             "configurations": [
                 {
@@ -511,12 +672,14 @@ def _run_spec(
     workspace: Path,
     artifacts: Path,
     output_name: str,
+    run_id: str | None = None,
 ) -> ProcessResult:
     result = run_bounded_command(
         expand_command(
             specification.command,
             workspace=workspace,
             artifacts=artifacts,
+            run_id=run_id,
         ),
         cwd=workspace,
         timeout_seconds=specification.timeout_seconds,
@@ -629,6 +792,21 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _optional_file_sha256(path: Path) -> str | None:
+    try:
+        return _file_sha256(path)
+    except OSError:
+        return None
+
+
 def _atomic_json(path: Path, value: object) -> None:
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     temporary.write_text(
@@ -677,6 +855,15 @@ def _git_environment() -> dict[str, str]:
 def _git_commit(path: Path) -> str | None:
     try:
         return _git_output(path, "rev-parse", "HEAD")
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+
+
+def _git_clean(path: Path) -> bool | None:
+    try:
+        return not bool(
+            _git_output(path, "status", "--porcelain", "--untracked-files=all")
+        )
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
 

@@ -103,7 +103,7 @@ task before committing to a large matrix.
 
 ### Optional Blackbox evidence
 
-The current Blackbox `changes HEAD..WORKTREE --json` contract can be attached at import time:
+The bounded Blackbox evidence bundle can be attached at import time:
 
 ```bash
 python -m benchmark liveswebench import \
@@ -114,8 +114,13 @@ python -m benchmark liveswebench import \
   --blackbox-executable /Users/calvin/Documents/blackbox/.venv/bin/blackbox
 ```
 
-Blackbox runs on a compact base-commit clone with the captured candidate patch applied. Dependency
-directories are not copied. Blackbox remains evidence, not the correctness grader.
+For every run, the adapter creates a disposable analysis clone, ingests Python `baseline` and
+`candidate` snapshots into `blackbox-evidence.sqlite3`, and invokes
+`blackbox evidence HEAD..WORKTREE` with the same `run_id` stored in `runs.jsonl`. The canonical
+schema-v1 bundle is stored as
+`evidence-blackbox-evidence.txt`; baseline/candidate ingestion logs and evidence stderr are retained
+beside it. Dependency directories are not copied. Blackbox remains evidence, not the correctness
+grader, and trace/replay evidence is absent until task-specific fixtures are supplied.
 
 ## 5. Run one baseline pilot
 
@@ -134,13 +139,15 @@ python -m benchmark run \
 
 Inspect these fields before scaling up:
 
+- `schedule.json`: the exact seed, replicate count, and execution assignment order;
 - `runs.jsonl`: `preparation_error`, `execution_error`, `artifact_errors`,
-  `termination_reason`, `grader_error`, `verified_success`, `false_success`, and token/timing
-  counters;
+  `termination_reason`, `grader_error`, `verified_success`, `false_success`, token counters,
+  agent/whole-run/phase timing, and absolute memory snapshots;
 - `artifacts/<run_id>/setup.txt` and `liveswebench-setup.log`;
 - `artifacts/<run_id>/patch.diff`;
 - `artifacts/<run_id>/external-verifier.txt` and `liveswebench-hidden-tests.log`;
 - `summary.json`: the aggregate verified and efficiency metrics.
+- `analysis.json`: task-clustered intervals and paired configuration effects.
 
 The strict grader uses exit code `0` for acceptance, `1` for candidate rejection, and `2` for an
 infrastructure failure. This is intentionally stricter than LiveSWEBench's stock log-oriented test
@@ -224,6 +231,9 @@ python -m benchmark run \
   --config strong_prompt_only \
   --config context_plus_verification \
   --config full \
+  --replicates 7 \
+  --execution-order counterbalanced \
+  --execution-seed 1729 \
   --model qwen/qwen3-14b \
   --model-revision REPLACE_WITH_EXACT_MODEL_ARTIFACT_REVISION \
   --quantization REPLACE_WITH_EXACT_QUANTIZATION \
@@ -233,17 +243,34 @@ python -m benchmark run \
 ```
 
 Use the same model artifact, quantization, context limit, sampling settings, task set, and resource
-budgets for every profile. Keep GPU tasks in a separate stratum. Record host load and thermal state,
-and repeat the experiment with a counterbalanced order before drawing performance conclusions from
-small differences.
+budgets for every profile. Keep GPU tasks in a separate stratum. Record host load and thermal state.
+The runner executes sequentially and records a reproducible counterbalanced schedule, so profile
+position is balanced over each complete seven-replicate block.
+
+Use one replicate for the operational pilot, three for an exploratory matrix, and seven for the
+initial measured seven-profile study. If the task-clustered intervals in `analysis.json` are still
+too wide, preregister a second complete block and use 14. Do not treat 50 attempts on one task as 50
+independent tasks: replicates are nested within task, and the built-in analysis resamples tasks as
+the unit of generalization. Under a fixed run budget, add diverse tasks before increasing repeats.
+The run count is `tasks x 7 x replicates`; calculate it before starting LM Studio.
+
+`runs.jsonl` is the immutable raw source for analysis. `summary.json` is descriptive, while
+`analysis.json` reports task-weighted rates, task-cluster bootstrap intervals, matched paired
+deltas, exact task-direction sign tests, and Holm-adjusted p-values for the comparison family. The
+statistics are convenient and auditable, but they do not replace a preregistered primary contrast,
+task-selection rule, exclusion policy, or independent replication.
 
 ## Current integration boundaries
 
 - LiveSWEBench is the task and hidden-test provider; it is not the experiment scheduler.
 - The adapter supports autonomous `agent` tasks only.
-- Blackbox's current one-shot integration is deterministic change evidence. Deeper snapshot, trace,
-  impact, or replay evidence still needs task-specific orchestration.
+- Blackbox's bounded schema-v1 bundle is correlated to each benchmark `run_id` and includes Python
+  baseline/candidate static evidence. Mixed-language ingestion does not currently carry the clean
+  Git-origin fields required by impact/evidence, and the adapter does not yet generate task-specific
+  runtime traces or identical-fixture replay inputs. Those sections remain evidence gaps rather
+  than inferred data.
 - bcov receives privacy-bounded runtime observations and registered configuration identity. It does
   not execute the benchmark or decide correctness.
-- A formal study still needs operator-owned task selection, environment calibration, repeated runs,
-  and statistical analysis. Passing this runbook proves the plumbing, not the research conclusion.
+- Repeated execution and task-clustered analysis are built in. A formal study still needs
+  operator-owned task selection, environment calibration, preregistration, and independent
+  replication. Passing this runbook proves the plumbing, not the research conclusion.

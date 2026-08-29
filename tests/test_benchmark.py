@@ -145,15 +145,37 @@ class BenchmarkTests(unittest.TestCase):
 
             row = json.loads((experiment / "runs.jsonl").read_text(encoding="utf-8"))
             manifest = json.loads((experiment / "manifest.json").read_text(encoding="utf-8"))
+            schedule = json.loads((experiment / "schedule.json").read_text(encoding="utf-8"))
             summary = json.loads((experiment / "summary.json").read_text(encoding="utf-8"))
+            analysis = json.loads((experiment / "analysis.json").read_text(encoding="utf-8"))
             artifacts = Path(row["artifacts"])
 
+            self.assertEqual(row["schema_version"], 2)
+            self.assertEqual(row["sequence"], 1)
+            self.assertEqual(row["replicate"], 1)
+            self.assertEqual(row["configuration_position"], 1)
+            self.assertEqual(len(row["patch_sha256"]), 64)
             self.assertTrue(row["verified_success"])
             self.assertTrue(row["agent_completed"])
             self.assertTrue(row["claimed_success"])
             self.assertFalse(row["false_success"])
             self.assertEqual(row["total_tokens"], 25)
             self.assertEqual(summary["overall"]["verified_successes"], 1)
+            self.assertGreaterEqual(
+                row["total_run_wall_clock_time"],
+                row["wall_clock_time"],
+            )
+            self.assertIn("grader", row["phase_timings"])
+            self.assertEqual(row["memory"]["peak_bytes"], row["peak_memory"])
+            self.assertEqual(
+                row["memory"]["peak_above_start_bytes"],
+                row["peak_memory_above_start"],
+            )
+            self.assertEqual(schedule["scheduled_run_count"], 1)
+            self.assertEqual(manifest["execution"]["order"], "counterbalanced")
+            self.assertEqual(len(manifest["outputs"]["runs"]["sha256"]), 64)
+            self.assertEqual(analysis["unit_of_generalization"], "task")
+            self.assertEqual(analysis["configurations"][0]["valid_runs"], 1)
             self.assertIn("new", (artifacts / "patch.diff").read_text(encoding="utf-8"))
             self.assertTrue((artifacts / "external-verifier.txt").is_file())
             self.assertTrue((artifacts / "evidence-blackbox-contract-smoke.txt").is_file())
@@ -169,6 +191,92 @@ class BenchmarkTests(unittest.TestCase):
             self.assertNotIn("outcome", observation)
             manifest_text = json.dumps(manifest)
             self.assertNotIn(verifier_script, manifest_text)
+
+    def test_runner_executes_every_task_configuration_replicate_assignment(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repository = root / "source"
+            repository.mkdir()
+            _git(repository, "init", "-q")
+            (repository / "value.txt").write_text("stable\n", encoding="utf-8")
+            _git(repository, "add", "value.txt")
+            _git(
+                repository,
+                "-c",
+                "user.name=Benchmark",
+                "-c",
+                "user.email=benchmark@example.invalid",
+                "commit",
+                "-qm",
+                "baseline",
+            )
+            turn = ModelTurn(
+                message={
+                    "role": "assistant",
+                    "content": "No change required.\nTASK_STATUS: success",
+                },
+                response_model="fake-model-v1",
+                finish_reason="stop",
+                input_tokens=2,
+                output_tokens=2,
+                total_tokens=4,
+            )
+            model = FakeModel([turn, turn, turn, turn])
+            task = BenchmarkTask(
+                id="stable-task",
+                prompt="Leave the valid repository unchanged.",
+                repository=repository,
+                revision="HEAD",
+                benchmark_version="test-v1",
+                test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+                verifier=CommandSpec(
+                    "hidden-tests",
+                    (sys.executable, "-c", "raise SystemExit(0)"),
+                ),
+                limits=ResourceLimits(),
+            )
+
+            experiment = ExperimentRunner(
+                model_settings=ModelSettings(identifier="fake-model"),
+                results_root=root / "results",
+                model_factory=lambda _settings: model,
+            ).run(
+                [task],
+                [
+                    HarnessConfiguration(name="baseline"),
+                    HarnessConfiguration(name="context_only", context_engineering=True),
+                ],
+                experiment_id="repeated-experiment",
+                replicates=2,
+                execution_seed=11,
+                bootstrap_samples=20,
+            )
+
+            rows = [
+                json.loads(line)
+                for line in (experiment / "runs.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            schedule = json.loads((experiment / "schedule.json").read_text(encoding="utf-8"))
+            analysis = json.loads((experiment / "analysis.json").read_text(encoding="utf-8"))
+
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(
+                {
+                    (row["task_id"], row["configuration"], row["replicate"])
+                    for row in rows
+                },
+                {
+                    ("stable-task", "baseline", 1),
+                    ("stable-task", "baseline", 2),
+                    ("stable-task", "context_only", 1),
+                    ("stable-task", "context_only", 2),
+                },
+            )
+            self.assertEqual(
+                [row["sequence"] for row in rows],
+                [assignment["sequence"] for assignment in schedule["assignments"]],
+            )
+            self.assertEqual(analysis["comparisons"][0]["matched_replicate_pairs"], 2)
 
     def test_false_success_requires_a_real_grader_rejection(self) -> None:
         rows = [
