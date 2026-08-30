@@ -9,6 +9,11 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any
 
+from benchmark.outcomes import (
+    pair_sensitivity_exclusion_reason,
+    sensitivity_exclusion_reason,
+)
+
 _METRICS = (
     "total_tokens",
     "wall_clock_time",
@@ -18,7 +23,27 @@ _METRICS = (
     "external_command_wall_clock_time",
     "peak_memory",
     "peak_memory_above_start",
+    "average_memory",
+    "runtime_peak_memory",
+    "runtime_average_memory",
+    "reasoning_output_tokens",
+    "provider_time_to_first_token_seconds",
+    "provider_generation_time_seconds",
+    "provider_reasoning_time_seconds",
+    "provider_tokens_per_second",
+    "context_exposure_estimated_tokens",
+    "context_expansion_depth_proxy",
+    "duplicate_information_ratio_proxy",
+    "context_utilization_ratio_proxy",
 )
+_CONTEXT_METRIC_FIELDS = {
+    "context_exposure_estimated_tokens": (
+        "observed_context_exposure_estimated_tokens"
+    ),
+    "context_expansion_depth_proxy": "context_expansion_depth_proxy",
+    "duplicate_information_ratio_proxy": "duplicate_information_ratio_proxy",
+    "context_utilization_ratio_proxy": "context_utilization_ratio_proxy",
+}
 
 
 #////////////////////
@@ -64,7 +89,7 @@ def analyze_results(
     _apply_holm_adjustment(comparisons)
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "unit_of_generalization": "task",
         "replicate_treatment": "nested_within_task",
         "confidence_level": confidence_level,
@@ -80,7 +105,10 @@ def analyze_results(
         "notes": [
             "Raw attempts remain canonical in runs.jsonl.",
             "Intervals for task-weighted estimates resample tasks, not individual attempts.",
-            "Infrastructure failures are reported and excluded from effect estimates.",
+            "Primary success estimates use all attempts and matched pairs.",
+            "Valid-only sensitivity estimates exclude infrastructure failures, "
+            "context-contract failures, and explicitly transient provider failures.",
+            "Secondary efficiency estimates use valid-only matched pairs.",
             "P-values are descriptive and are not a substitute for preregistered decisions.",
         ],
     }
@@ -95,18 +123,16 @@ def _configuration_analysis(
     seed: int,
 ) -> dict[str, object]:
     selected = [row for row in rows if row.get("configuration") == configuration]
-    valid = [row for row in selected if _infrastructure_reason(row) is None]
+    valid = [row for row in selected if sensitivity_exclusion_reason(row) is None]
     reasons = Counter(
         reason
         for row in selected
-        if (reason := _infrastructure_reason(row)) is not None
+        if (reason := sensitivity_exclusion_reason(row)) is not None
     )
-    successes = sum(bool(row.get("verified_success")) for row in valid)
-    task_values: dict[str, list[float]] = defaultdict(list)
-    for row in valid:
-        task_values[_task_id(row)].append(float(bool(row.get("verified_success"))))
-    task_means = [statistics.fmean(values) for values in task_values.values()]
-    task_weighted_rate = _mean(task_means)
+    successes = sum(bool(row.get("verified_success")) for row in selected)
+    valid_successes = sum(bool(row.get("verified_success")) for row in valid)
+    task_means = _task_success_means(selected)
+    valid_task_means = _task_success_means(valid)
 
     return {
         "configuration": configuration,
@@ -114,19 +140,33 @@ def _configuration_analysis(
         "valid_runs": len(valid),
         "excluded_runs": len(selected) - len(valid),
         "excluded_run_reasons": dict(sorted(reasons.items())),
-        "task_count": len(task_values),
-        "raw_verified_success_rate": _rate(successes, len(valid)),
+        "task_count": len(task_means),
+        "valid_only_task_count": len(valid_task_means),
+        "raw_verified_success_rate": _rate(successes, len(selected)),
         "raw_verified_success_rate_interval": _wilson_interval(
             successes,
-            len(valid),
+            len(selected),
             confidence_level=confidence_level,
         ),
-        "task_weighted_verified_success_rate": task_weighted_rate,
+        "task_weighted_verified_success_rate": _mean(task_means),
         "task_cluster_bootstrap_interval": _bootstrap_mean_interval(
             task_means,
             confidence_level=confidence_level,
             bootstrap_samples=bootstrap_samples,
             seed=seed,
+        ),
+        "valid_only_raw_verified_success_rate": _rate(valid_successes, len(valid)),
+        "valid_only_raw_verified_success_rate_interval": _wilson_interval(
+            valid_successes,
+            len(valid),
+            confidence_level=confidence_level,
+        ),
+        "valid_only_task_weighted_verified_success_rate": _mean(valid_task_means),
+        "valid_only_task_cluster_bootstrap_interval": _bootstrap_mean_interval(
+            valid_task_means,
+            confidence_level=confidence_level,
+            bootstrap_samples=bootstrap_samples,
+            seed=_derived_seed(seed, "valid-only"),
         ),
     }
 
@@ -153,35 +193,27 @@ def _comparison_analysis(
     common_keys = sorted(baseline_keys & candidate_keys)
     unmatched = len(baseline_keys ^ candidate_keys)
     excluded_reasons: Counter[str] = Counter()
+    matched_pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     valid_pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
 
     for task_id, replicate in common_keys:
         baseline_row = indexed[(task_id, replicate, baseline)]
         candidate_row = indexed[(task_id, replicate, candidate)]
+        pair = (task_id, baseline_row, candidate_row)
+        matched_pairs.append(pair)
         if (
-            _infrastructure_reason(baseline_row) is not None
-            or _infrastructure_reason(candidate_row) is not None
-        ):
-            excluded_reasons["infrastructure"] += 1
+            reason := pair_sensitivity_exclusion_reason(baseline_row, candidate_row)
+        ) is not None:
+            excluded_reasons[reason] += 1
             continue
-        valid_pairs.append((task_id, baseline_row, candidate_row))
+        valid_pairs.append(pair)
 
-    success_deltas: dict[str, list[float]] = defaultdict(list)
-    for task_id, baseline_row, candidate_row in valid_pairs:
-        success_deltas[task_id].append(
-            float(bool(candidate_row.get("verified_success")))
-            - float(bool(baseline_row.get("verified_success")))
-        )
-    task_success_deltas = {
-        task_id: statistics.fmean(values)
-        for task_id, values in success_deltas.items()
-    }
+    task_success_deltas = _task_success_deltas(matched_pairs)
+    valid_task_success_deltas = _task_success_deltas(valid_pairs)
     success_delta_values = list(task_success_deltas.values())
-    direction_counts = {
-        "candidate_better": sum(value > 0 for value in success_delta_values),
-        "baseline_better": sum(value < 0 for value in success_delta_values),
-        "tied": sum(value == 0 for value in success_delta_values),
-    }
+    valid_success_delta_values = list(valid_task_success_deltas.values())
+    direction_counts = _direction_counts(success_delta_values)
+    valid_direction_counts = _direction_counts(valid_success_delta_values)
     sign_p_value = _sign_test(
         direction_counts["candidate_better"],
         direction_counts["baseline_better"],
@@ -203,7 +235,9 @@ def _comparison_analysis(
         "candidate": candidate,
         "effect_direction": "candidate_minus_baseline",
         "task_count": len(task_success_deltas),
-        "matched_replicate_pairs": len(valid_pairs),
+        "matched_replicate_pairs": len(matched_pairs),
+        "valid_only_task_count": len(valid_task_success_deltas),
+        "valid_only_matched_replicate_pairs": len(valid_pairs),
         "excluded_pair_count": sum(excluded_reasons.values()),
         "excluded_pair_reasons": dict(sorted(excluded_reasons.items())),
         "unmatched_run_count": unmatched,
@@ -217,6 +251,21 @@ def _comparison_analysis(
         "task_direction_counts": direction_counts,
         "sign_test_p_value": sign_p_value,
         "holm_adjusted_p_value": None,
+        "valid_only_verified_success_rate_delta": _mean(valid_success_delta_values),
+        "valid_only_verified_success_rate_delta_interval": _bootstrap_mean_interval(
+            valid_success_delta_values,
+            confidence_level=confidence_level,
+            bootstrap_samples=bootstrap_samples,
+            seed=_derived_seed(
+                seed,
+                f"comparison:{baseline}:{candidate}:valid-only-success",
+            ),
+        ),
+        "valid_only_task_direction_counts": valid_direction_counts,
+        "valid_only_sign_test_p_value": _sign_test(
+            valid_direction_counts["candidate_better"],
+            valid_direction_counts["baseline_better"],
+        ),
         "metric_deltas": metric_deltas,
     }
 
@@ -232,8 +281,8 @@ def _metric_delta_analysis(
     task_values: dict[str, list[float]] = defaultdict(list)
     matched_pairs = 0
     for task_id, baseline_row, candidate_row in pairs:
-        baseline_value = _finite_number(baseline_row.get(metric))
-        candidate_value = _finite_number(candidate_row.get(metric))
+        baseline_value = _metric_value(baseline_row, metric)
+        candidate_value = _metric_value(candidate_row, metric)
         if baseline_value is None or candidate_value is None:
             continue
         task_values[task_id].append(candidate_value - baseline_value)
@@ -252,6 +301,37 @@ def _metric_delta_analysis(
             bootstrap_samples=bootstrap_samples,
             seed=seed,
         ),
+    }
+
+
+def _task_success_means(rows: Iterable[dict[str, Any]]) -> list[float]:
+    task_values: dict[str, list[float]] = defaultdict(list)
+    for row in rows:
+        task_values[_task_id(row)].append(float(bool(row.get("verified_success"))))
+    return [statistics.fmean(values) for values in task_values.values()]
+
+
+def _task_success_deltas(
+    pairs: Iterable[tuple[str, dict[str, Any], dict[str, Any]]],
+) -> dict[str, float]:
+    task_values: dict[str, list[float]] = defaultdict(list)
+    for task_id, baseline_row, candidate_row in pairs:
+        task_values[task_id].append(
+            float(bool(candidate_row.get("verified_success")))
+            - float(bool(baseline_row.get("verified_success")))
+        )
+    return {
+        task_id: statistics.fmean(values)
+        for task_id, values in task_values.items()
+    }
+
+
+def _direction_counts(values: Iterable[float]) -> dict[str, int]:
+    collected = list(values)
+    return {
+        "candidate_better": sum(value > 0 for value in collected),
+        "baseline_better": sum(value < 0 for value in collected),
+        "tied": sum(value == 0 for value in collected),
     }
 
 
@@ -410,15 +490,6 @@ def _task_id(row: dict[str, Any]) -> str:
     return value
 
 
-def _infrastructure_reason(row: dict[str, Any]) -> str | None:
-    if any(
-        row.get(field)
-        for field in ("preparation_error", "execution_error", "grader_error")
-    ):
-        return "infrastructure"
-    return None
-
-
 def _finite_number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -426,11 +497,40 @@ def _finite_number(value: object) -> float | None:
     return converted if math.isfinite(converted) else None
 
 
+def _metric_value(row: dict[str, Any], metric: str) -> float | None:
+    context_field = _CONTEXT_METRIC_FIELDS.get(metric)
+    if context_field is None:
+        return _finite_number(row.get(metric))
+    context = row.get("context_efficiency")
+    if not isinstance(context, dict) or context.get("status") != "complete":
+        return None
+    return _finite_number(context.get(context_field))
+
+
 def _metric_unit(metric: str) -> str:
-    if metric == "total_tokens":
+    if metric in {
+        "total_tokens",
+        "reasoning_output_tokens",
+        "context_exposure_estimated_tokens",
+    }:
         return "tokens"
-    if metric in {"peak_memory", "peak_memory_above_start"}:
+    if metric == "context_expansion_depth_proxy":
+        return "acquisition_rounds"
+    if metric in {
+        "duplicate_information_ratio_proxy",
+        "context_utilization_ratio_proxy",
+    }:
+        return "ratio"
+    if metric in {
+        "peak_memory",
+        "peak_memory_above_start",
+        "average_memory",
+        "runtime_peak_memory",
+        "runtime_average_memory",
+    }:
         return "bytes"
+    if metric == "provider_tokens_per_second":
+        return "tokens_per_second"
     return "seconds"
 
 

@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from harness import HarnessConfiguration
 
 DEFAULT_CONFIGURATION_FILE = Path(__file__).with_name("configurations.json")
+DEFAULT_MODEL_PROVIDER = "lm-studio"
+DEFAULT_MODEL_API_VERSION = "lm-studio-openai-chat-completions-v0"
 
 
 #////////////////////
@@ -21,18 +23,29 @@ DEFAULT_CONFIGURATION_FILE = Path(__file__).with_name("configurations.json")
 class ModelSettings:
     identifier: str
     revision: str | None = None
-    base_url: str = "http://127.0.0.1:1234/v1"
+    provider: str = DEFAULT_MODEL_PROVIDER
+    api_version: str = DEFAULT_MODEL_API_VERSION
+    base_url: str = "http://127.0.0.1:1234/api/v0"
     quantization: str | None = None
     context_limit: int | None = None
     temperature: float | None = 0.0
     sampling_settings: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not self.identifier.strip():
+        if not isinstance(self.identifier, str) or not self.identifier.strip():
             raise ValueError("Model identifier cannot be empty.")
         if self.revision is not None and not self.revision.strip():
             raise ValueError("Model revision cannot be empty when provided.")
+        if not isinstance(self.provider, str) or not self.provider.strip():
+            raise ValueError("Model provider cannot be empty.")
+        if not isinstance(self.api_version, str) or not self.api_version.strip():
+            raise ValueError("Model API version cannot be empty.")
         _validate_local_model_url(self.base_url)
+        _validate_provider_api_endpoint(
+            provider=self.provider,
+            api_version=self.api_version,
+            base_url=self.base_url,
+        )
         if self.context_limit is not None and (
             isinstance(self.context_limit, bool)
             or not isinstance(self.context_limit, int)
@@ -52,6 +65,8 @@ class ModelSettings:
         return {
             "identifier": self.identifier,
             "revision": self.revision,
+            "provider": self.provider,
+            "api_version": self.api_version,
             "base_url": self.base_url,
             "quantization": self.quantization,
             "context_limit": self.context_limit,
@@ -123,3 +138,20 @@ def _validate_local_model_url(value: str) -> None:
         is_loopback = False
     if not is_loopback:
         raise ValueError("Model base URL must use a numeric loopback host.")
+
+
+def _validate_provider_api_endpoint(
+    *,
+    provider: str,
+    api_version: str,
+    base_url: str,
+) -> None:
+    if (
+        provider == DEFAULT_MODEL_PROVIDER
+        and api_version == DEFAULT_MODEL_API_VERSION
+        and urlsplit(base_url).path.rstrip("/") != "/api/v0"
+    ):
+        raise ValueError(
+            "The default LM Studio v0 API identity requires a /api/v0 base URL; "
+            "set an explicit API version for any other endpoint."
+        )

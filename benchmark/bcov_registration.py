@@ -98,8 +98,6 @@ def register_configurations(
     limits: ResourceLimits,
     model_settings: ModelSettings,
     code_revision: str,
-    provider: str = "lm-studio",
-    api_version: str = "openai-chat-completions-v1",
     prompt_version: int = 1,
     timeout_seconds: float = 30.0,
 ) -> dict[str, object]:
@@ -115,10 +113,8 @@ def register_configurations(
         executable=executable,
         project=project,
         configurations=selected,
-        model_revision=model_settings.revision,
+        model_settings=model_settings,
         code_revision=code_revision,
-        provider=provider,
-        api_version=api_version,
         prompt_version=prompt_version,
         timeout_seconds=timeout_seconds,
     )
@@ -171,8 +167,8 @@ def register_configurations(
 
         manifest: dict[str, object] = {
             "name": f"local-agent-{configuration.name}",
-            "provider": provider,
-            "api_version": api_version,
+            "provider": model_settings.provider,
+            "api_version": model_settings.api_version,
             "model": model_settings.identifier,
             "model_revision": model_settings.revision,
             "prompt_hash": expected_prompt_hash,
@@ -222,8 +218,8 @@ def register_configurations(
         "schema_version": 1,
         "bcov_project": str(project),
         "code_revision": code_revision,
-        "provider": provider,
-        "api_version": api_version,
+        "provider": model_settings.provider,
+        "api_version": model_settings.api_version,
         "model": model_settings.as_dict(),
         "resource_limits": limits.as_dict(),
         "prompt_version": prompt_version,
@@ -259,6 +255,8 @@ def validate_registration_receipt(
     expected_top_level = {
         "schema_version": 1,
         "code_revision": code_revision,
+        "provider": model_settings.provider,
+        "api_version": model_settings.api_version,
         "model": model_settings.as_dict(),
         "resource_limits": limits.as_dict(),
         "configuration_map": configuration_map,
@@ -269,8 +267,6 @@ def validate_registration_receipt(
                 f"bcov registration receipt does not match the current {key.replace('_', ' ')}."
             )
 
-    provider = _required_string(receipt, "provider", noun="registration receipt")
-    api_version = _required_string(receipt, "api_version", noun="registration receipt")
     records = receipt.get("configurations")
     if not isinstance(records, dict):
         raise ValueError(  # noqa: TRY004 - malformed JSON is a user-facing value error.
@@ -293,8 +289,8 @@ def validate_registration_receipt(
         )
         expected_identity = {
             "name": f"local-agent-{configuration.name}",
-            "provider": provider,
-            "api_version": api_version,
+            "provider": model_settings.provider,
+            "api_version": model_settings.api_version,
             "model": model_settings.identifier,
             "model_revision": model_settings.revision,
             "prompt_hash": prompt_hash(configuration),
@@ -324,10 +320,8 @@ def _validate_registration_inputs(
     executable: Path,
     project: Path,
     configurations: Sequence[HarnessConfiguration],
-    model_revision: str | None,
+    model_settings: ModelSettings,
     code_revision: str,
-    provider: str,
-    api_version: str,
     prompt_version: int,
     timeout_seconds: float,
 ) -> None:
@@ -342,17 +336,20 @@ def _validate_registration_inputs(
         raise ValueError("bcov registration configuration names must be unique.")
     for field_name, value in {
         "code revision": code_revision,
-        "provider": provider,
-        "API version": api_version,
+        "provider": model_settings.provider,
+        "API version": model_settings.api_version,
     }.items():
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"bcov {field_name} must be a non-empty string.")
-    for field_name, value in (("provider", provider), ("API version", api_version)):
+    for field_name, value in (
+        ("provider", model_settings.provider),
+        ("API version", model_settings.api_version),
+    ):
         if not _BCOV_ID.fullmatch(value):
             raise ValueError(
                 f"bcov {field_name} must use only record-ID characters."
             )
-    if model_revision is None or not model_revision.strip():
+    if model_settings.revision is None or not model_settings.revision.strip():
         raise ValueError("bcov model revision must be provided for registration.")
     if isinstance(prompt_version, bool) or prompt_version <= 0:
         raise ValueError("bcov prompt version must be a positive integer.")

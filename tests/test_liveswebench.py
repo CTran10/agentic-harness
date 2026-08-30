@@ -46,6 +46,14 @@ class _FakeModel:
         self.messages.append(messages)
         return self.turns.pop(0)
 
+    def preflight(self, *, context_limit=None):
+        return {
+            "status": "passed",
+            "requested_model": self.model,
+            "response_model": self.model,
+            "context_limit": context_limit,
+        }
+
 
 class LiveSWEBenchAdapterTests(unittest.TestCase):
     def test_blackbox_runtime_rejects_wrong_run_identity(self) -> None:
@@ -194,6 +202,7 @@ raise SystemExit(0 if valid else 1)
                 model_settings=ModelSettings(identifier="fake-model"),
                 results_root=root / "results",
                 model_factory=lambda _settings: model,
+                bcov_configuration_map={"baseline": "sys_liveswebench_baseline"},
             ).run(
                 [task],
                 [HarnessConfiguration(name="baseline")],
@@ -205,6 +214,10 @@ raise SystemExit(0 if valid else 1)
             self.assertTrue(row["verified_success"])
             self.assertEqual(row["setup"]["status"], "passed")
             self.assertEqual(row["grader"]["status"], "passed")
+            observation = json.loads(
+                (artifacts / "bcov-observation.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(observation["benchmark_result"]["verified_success"])
             self.assertTrue(row["latest_tests_passed"])
             self.assertTrue((artifacts / "liveswebench-visible-tests.log").is_file())
             self.assertTrue((artifacts / "liveswebench-hidden-tests.log").is_file())
@@ -485,7 +498,7 @@ if arguments[0] == "ingest":
         for index, value in enumerate(arguments)
         if value == "--language"
     ]
-    if languages != ["python"]:
+    if languages != ["python", "javascript", "typescript"]:
         raise SystemExit(2)
     existing = database.read_text(encoding="utf-8") if database.exists() else ""
     database.write_text(existing + version + "\\n", encoding="utf-8")
@@ -577,7 +590,7 @@ def _tool_turn(identifier: str, name: str, arguments: dict[str, object]) -> Mode
                 }
             ],
         },
-        response_model="fake-model-v1",
+        response_model="fake-model",
         finish_reason="tool_calls",
         input_tokens=10,
         output_tokens=4,
@@ -588,7 +601,7 @@ def _tool_turn(identifier: str, name: str, arguments: dict[str, object]) -> Mode
 def _final_turn(content: str) -> ModelTurn:
     return ModelTurn(
         message={"role": "assistant", "content": content},
-        response_model="fake-model-v1",
+        response_model="fake-model",
         finish_reason="stop",
         input_tokens=8,
         output_tokens=3,

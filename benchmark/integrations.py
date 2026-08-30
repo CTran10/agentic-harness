@@ -25,6 +25,8 @@ def build_bcov_observation(
     false_success: bool | None = None,
     failure_category: str | None = None,
     peak_memory_bytes: int | None = None,
+    provider: str,
+    api_version: str,
 ) -> dict[str, object]:
     if agent_result.termination_reason == "completed":
         status = "success"
@@ -33,6 +35,7 @@ def build_bcov_observation(
         "token_budget",
         "tool_budget",
         "turn_budget",
+        "context_budget",
     }:
         status = "partial"
     else:
@@ -42,7 +45,13 @@ def build_bcov_observation(
     tool_calls: list[dict[str, object]] = []
     for event in agent_result.telemetry.events:
         if event.get("type") == "model_turn":
-            model_calls.append(_bcov_model_call(event))
+            model_calls.append(
+                _bcov_model_call(
+                    event,
+                    provider=provider,
+                    api_version=api_version,
+                )
+            )
         elif event.get("type") == "tool_call":
             tool_calls.append(_bcov_tool_call(event))
 
@@ -98,13 +107,18 @@ def load_bcov_configuration_map(path: str | Path) -> dict[str, str]:
     return cast(dict[str, str], value)
 
 
-def _bcov_model_call(event: dict[str, object]) -> dict[str, object]:
+def _bcov_model_call(
+    event: dict[str, object],
+    *,
+    provider: str,
+    api_version: str,
+) -> dict[str, object]:
     value: dict[str, object] = {
         "sequence": event["sequence"],
-        "provider": "lm-studio",
+        "provider": provider,
         "model": event.get("response_model") or event.get("requested_model") or "unknown",
         "requested_model": event.get("requested_model") or "unknown",
-        "api_version": "openai-chat-completions-v1",
+        "api_version": api_version,
         "status": "completed" if event.get("status") == "completed" else "failed",
         "duration_ms": round(_event_number(event, "duration_seconds") * 1_000, 3),
     }
@@ -119,11 +133,12 @@ def _bcov_model_call(event: dict[str, object]) -> dict[str, object]:
 
 
 def _bcov_tool_call(event: dict[str, object]) -> dict[str, object]:
+    status = "failure" if event["status"] == "error" else event["status"]
     value: dict[str, object] = {
         "sequence": event["sequence"],
         "name": event["name"],
         "phase": "call",
-        "status": event["status"],
+        "status": status,
         "argument_shape": event.get("argument_shape", {}),
         "parent_model_sequence": event["parent_model_sequence"],
         "duration_ms": round(_event_number(event, "duration_seconds") * 1_000, 3),

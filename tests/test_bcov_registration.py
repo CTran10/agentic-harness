@@ -21,6 +21,60 @@ from harness import HarnessConfiguration, ResourceLimits, build_system_prompt
 
 
 class BcovRegistrationTests(unittest.TestCase):
+    def test_model_settings_own_validated_provider_and_api_identity(self) -> None:
+        settings = ModelSettings(
+            identifier="local-model",
+            provider="custom-provider",
+            api_version="custom-chat-v2",
+        )
+
+        self.assertEqual(settings.as_dict()["provider"], "custom-provider")
+        self.assertEqual(settings.as_dict()["api_version"], "custom-chat-v2")
+        with self.assertRaisesRegex(ValueError, "provider"):
+            ModelSettings(identifier="local-model", provider=" ")
+        with self.assertRaisesRegex(ValueError, "API version"):
+            ModelSettings(identifier="local-model", api_version="")
+        with self.assertRaisesRegex(ValueError, "/api/v0"):
+            ModelSettings(
+                identifier="local-model",
+                base_url="http://127.0.0.1:1234/v1",
+            )
+
+    def test_run_and_registration_cli_accept_the_same_provider_identity(self) -> None:
+        parser = build_parser()
+        run_arguments = parser.parse_args(
+            [
+                "run",
+                "--tasks",
+                "/tmp/tasks.json",
+                "--provider",
+                "custom-provider",
+                "--api-version",
+                "custom-chat-v2",
+            ]
+        )
+        registration_arguments = parser.parse_args(
+            [
+                "bcov",
+                "register",
+                "--bcov-executable",
+                "/tmp/bcov",
+                "--bcov-project",
+                "/tmp/project",
+                "--output-dir",
+                "/tmp/output",
+                "--model-revision",
+                "model-revision",
+                "--provider",
+                "custom-provider",
+                "--api-version",
+                "custom-chat-v2",
+            ]
+        )
+
+        self.assertEqual(run_arguments.provider, registration_arguments.provider)
+        self.assertEqual(run_arguments.api_version, registration_arguments.api_version)
+
     def test_cli_accepts_a_complete_explicit_limit_profile(self) -> None:
         arguments = build_parser().parse_args(
             [
@@ -58,6 +112,8 @@ class BcovRegistrationTests(unittest.TestCase):
             settings = ModelSettings(
                 identifier="local-model",
                 revision="local-model-q4-sha256-1234",
+                provider="custom-provider",
+                api_version="custom-chat-v2",
                 quantization="q4_k_m",
                 context_limit=32_768,
                 sampling_settings={"seed": 42, "top_p": 0.9},
@@ -120,6 +176,8 @@ class BcovRegistrationTests(unittest.TestCase):
                     model_settings=ModelSettings(
                         identifier="different-model",
                         revision="different-revision",
+                        provider=settings.provider,
+                        api_version=settings.api_version,
                     ),
                     code_revision="a" * 40,
                 )
@@ -131,7 +189,11 @@ class BcovRegistrationTests(unittest.TestCase):
             build_system_prompt(configurations[0]),
         )
         self.assertEqual(baseline_manifest["seed"], "42")
-        self.assertEqual(baseline_manifest["provider"], "lm-studio")
+        self.assertEqual(baseline_manifest["provider"], "custom-provider")
+        self.assertEqual(baseline_manifest["api_version"], "custom-chat-v2")
+        self.assertEqual(receipt["model"], settings.as_dict())
+        self.assertEqual(receipt["provider"], settings.provider)
+        self.assertEqual(receipt["api_version"], settings.api_version)
         self.assertEqual(prompt_mode, 0o600)
         self.assertEqual(map_mode, 0o600)
         self.assertEqual(output_mode, 0o700)

@@ -14,6 +14,8 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
+BLACKBOX_LANGUAGES = ("python", "javascript", "typescript")
+
 MAX_EVIDENCE_BYTES = 1_000_000
 MAX_LOG_BYTES = 2 * 1024 * 1024
 MAX_RUN_ID_CHARS = 128
@@ -198,9 +200,9 @@ def _ingest(
         str(repository),
         "--version",
         version,
-        "--language",
-        "python",
     ]
+    for language in BLACKBOX_LANGUAGES:
+        command.extend(("--language", language))
     command.extend(("--database", str(database)))
     _require_success(
         tuple(command),

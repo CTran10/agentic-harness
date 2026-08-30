@@ -1,22 +1,32 @@
+import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch as mock_patch
 
+import harness as harness_module
 from benchmark.config import load_configurations
 from harness import (
+    FINAL_ANSWER_BYTE_LIMIT,
+    FINAL_ANSWER_TRUNCATION_MARKER,
     MINIMAL_SYSTEM_PROMPT,
+    TRANSCRIPT_TEXT_LIMIT,
     AgentRunner,
+    AgentTelemetry,
     HarnessConfiguration,
     ResourceLimits,
 )
 from model import ModelTurn
 from tools.editing import apply_patch
+from tools.filesystem import read_file, search_code
 from tools.testing import run_tests
 
 
@@ -46,10 +56,27 @@ class FakeModel:
         return self.turns.pop(0)
 
 
-def final_turn(content: str, *, tokens: int = 3) -> ModelTurn:
+class RaisingModel:
+    model = "fake-model"
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.requests = 0
+
+    def complete(self, *_args, **_kwargs) -> ModelTurn:
+        self.requests += 1
+        raise self.error
+
+
+def final_turn(
+    content: str,
+    *,
+    tokens: int = 3,
+    response_model: str = "fake-model",
+) -> ModelTurn:
     return ModelTurn(
         message={"role": "assistant", "content": content},
-        response_model="fake-response-model",
+        response_model=response_model,
         finish_reason="stop",
         input_tokens=tokens,
         output_tokens=1,
@@ -73,7 +100,7 @@ def tool_turn(call_id: str, name: str, arguments: dict[str, object]) -> ModelTur
                 }
             ],
         },
-        response_model="fake-response-model",
+        response_model="fake-model",
         finish_reason="tool_calls",
         input_tokens=4,
         output_tokens=2,
@@ -82,6 +109,23 @@ def tool_turn(call_id: str, name: str, arguments: dict[str, object]) -> ModelTur
 
 
 class HarnessTests(unittest.TestCase):
+    def test_filesystem_tools_include_cpp_and_bound_large_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / "solver.cpp").write_text(
+                "int target_symbol = 1;\n",
+                encoding="utf-8",
+            )
+            (root / "large.txt").write_text("x" * 100_001, encoding="utf-8")
+            (root / "exact.txt").write_text("x" * 100_000, encoding="utf-8")
+
+            self.assertIn("solver.cpp:1", search_code(root, "target_symbol"))
+            truncated = read_file(root, "large.txt")
+            marker = "\n[File truncated at 100,000 characters.]"
+            self.assertEqual(len(truncated.removesuffix(marker)), 100_000)
+            self.assertTrue(truncated.endswith(marker))
+            self.assertEqual(len(read_file(root, "exact.txt")), 100_000)
+
     def test_apply_patch_rejects_ignored_untracked_files(self) -> None:
         patch = """diff --git a/ignored.txt b/ignored.txt
 new file mode 100644
@@ -179,6 +223,135 @@ new file mode 100644
         self.assertTrue(result.claimed_success)
         self.assertEqual(result.telemetry.total_tokens, 4)
 
+    def test_tool_events_capture_minimal_resource_exposure(self) -> None:
+        model = FakeModel(
+            [
+                tool_turn("read", "read_file", {"path": "src/value.py"}),
+                final_turn("Inspected the file.\nTASK_STATUS: incomplete"),
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "src" / "value.py"
+            source.parent.mkdir()
+            source.write_text("answer = 42\n", encoding="utf-8")
+            result = AgentRunner(
+                model,
+                HarnessConfiguration(name="baseline"),
+                ResourceLimits(),
+            ).run(
+                "Inspect the value.",
+                project_root=root,
+                test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+            )
+
+        event = next(
+            item for item in result.telemetry.events if item["type"] == "tool_call"
+        )
+        exposure = event["resource_exposure"]
+        self.assertEqual(exposure["status"], "recorded")
+        self.assertEqual(
+            exposure["path_sha256s"],
+            [hashlib.sha256(b"src/value.py").hexdigest()],
+        )
+        self.assertEqual(exposure["region_sha256"], event["result_sha256"])
+        self.assertEqual(exposure["estimated_tokens"], 4)
+        self.assertEqual(
+            exposure["token_estimation_method"],
+            "ceil_characters_divided_by_3",
+        )
+        self.assertNotIn("src/value.py", json.dumps(event))
+
+    def test_search_exposure_hashes_the_files_actually_returned(self) -> None:
+        model = FakeModel(
+            [
+                tool_turn("search", "search_code", {"query": "target_symbol"}),
+                final_turn("Located the symbol.\nTASK_STATUS: incomplete"),
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "src" / "value.py"
+            source.parent.mkdir()
+            source.write_text("target_symbol = 42\n", encoding="utf-8")
+            result = AgentRunner(
+                model,
+                HarnessConfiguration(name="baseline"),
+                ResourceLimits(),
+            ).run(
+                "Locate the target symbol.",
+                project_root=root,
+                test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+            )
+
+        event = next(
+            item for item in result.telemetry.events if item["type"] == "tool_call"
+        )
+        self.assertEqual(
+            event["resource_exposure"]["path_sha256s"],
+            [hashlib.sha256(b"src/value.py").hexdigest()],
+        )
+        self.assertNotIn("src/value.py", json.dumps(event))
+
+    def test_resource_exposure_hashes_apply_patch_file_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            exposure = harness_module._resource_exposure(
+                tool_name="apply_patch",
+                arguments={
+                    "patch": (
+                        "*** Begin Patch\n"
+                        "*** Update File: src/value.py\n"
+                        "*** End Patch"
+                    )
+                },
+                result="Done!",
+                result_digest="a" * 64,
+                project_root=Path(temporary),
+            )
+
+        self.assertEqual(
+            exposure["path_sha256s"],
+            [hashlib.sha256(b"src/value.py").hexdigest()],
+        )
+
+    def test_resource_exposure_failure_cannot_change_the_trajectory(self) -> None:
+        model = FakeModel(
+            [
+                tool_turn("read", "read_file", {"path": "value.py"}),
+                final_turn("Inspected the file.\nTASK_STATUS: incomplete"),
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "value.py").write_text("answer = 42\n", encoding="utf-8")
+            with mock_patch(
+                "harness._resource_exposure",
+                side_effect=RuntimeError("telemetry failed"),
+            ):
+                result = AgentRunner(
+                    model,
+                    HarnessConfiguration(name="baseline"),
+                    ResourceLimits(),
+                ).run(
+                    "Inspect the value.",
+                    project_root=root,
+                    test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+                )
+
+        event = next(
+            item for item in result.telemetry.events if item["type"] == "tool_call"
+        )
+        self.assertEqual(
+            event["resource_exposure"],
+            {"schema_version": 1, "status": "error"},
+        )
+        self.assertTrue(result.agent_completed)
+        self.assertIn("answer = 42", model.requests[1]["messages"][-1]["content"])
+        self.assertFalse(result.claimed_success)
+
     def test_planning_adds_only_explicit_plan_state_and_tool(self) -> None:
         model = FakeModel([final_turn("Blocked.\nTASK_STATUS: incomplete")])
 
@@ -256,7 +429,7 @@ new file mode 100644
                     },
                 ],
             },
-            response_model="fake-response-model",
+            response_model="fake-model",
             finish_reason="tool_calls",
             input_tokens=5,
             output_tokens=2,
@@ -314,7 +487,7 @@ new file mode 100644
                     },
                 ],
             },
-            response_model="fake-response-model",
+            response_model="fake-model",
             finish_reason="tool_calls",
             input_tokens=5,
             output_tokens=2,
@@ -382,7 +555,7 @@ new file mode 100644
                     },
                 ],
             },
-            response_model="fake-response-model",
+            response_model="fake-model",
             finish_reason="tool_calls",
             input_tokens=3,
             output_tokens=2,
@@ -403,6 +576,202 @@ new file mode 100644
 
         self.assertEqual(result.termination_reason, "tool_budget")
         self.assertEqual(result.telemetry.tool_calls, 1)
+
+    def test_provider_reported_context_overflow_is_a_contract_error(self) -> None:
+        model = FakeModel([final_turn("done", tokens=9_000)])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = AgentRunner(
+                model,
+                HarnessConfiguration(name="baseline"),
+                ResourceLimits(),
+                context_limit=8_192,
+            ).run(
+                "Inspect the project.",
+                project_root=Path(temporary),
+                test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+            )
+
+        self.assertEqual(result.termination_reason, "context_contract_error")
+        self.assertLess(model.requests[0]["max_output_tokens"], 8_192)
+
+    def test_exhausted_context_budget_stops_before_provider_call(self) -> None:
+        model = FakeModel([])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = AgentRunner(
+                model,
+                HarnessConfiguration(name="baseline"),
+                ResourceLimits(),
+                context_limit=1,
+            ).run(
+                "Inspect the project.",
+                project_root=Path(temporary),
+                test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+            )
+
+        self.assertEqual(result.termination_reason, "context_budget")
+        self.assertEqual(model.requests, [])
+
+    def test_provider_exception_keeps_structured_error_code(self) -> None:
+        authentication_type = type("AuthenticationError", (RuntimeError,), {})
+        rate_limit_type = type("APIStatusError", (RuntimeError,), {})
+        rate_limit_error = rate_limit_type("too many requests")
+        rate_limit_error.status_code = 429
+        cases = (
+            (authentication_type("unauthorized"), "authentication"),
+            (rate_limit_error, "rate_limit"),
+        )
+
+        for provider_error, expected_code in cases:
+            with self.subTest(expected_code=expected_code):
+                model = RaisingModel(provider_error)
+                with tempfile.TemporaryDirectory() as temporary:
+                    result = AgentRunner(
+                        model,
+                        HarnessConfiguration(name="baseline"),
+                        ResourceLimits(),
+                    ).run(
+                        "Inspect the project.",
+                        project_root=Path(temporary),
+                        test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+                    )
+
+                self.assertEqual(result.termination_reason, "provider_error")
+                self.assertEqual(
+                    result.telemetry.events[0]["error_code"],
+                    expected_code,
+                )
+                self.assertEqual(model.requests, 1)
+
+    def test_provider_classification_does_not_use_error_message_substrings(self) -> None:
+        model = RaisingModel(ValueError("bad request: reconnect is disabled"))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = AgentRunner(
+                model,
+                HarnessConfiguration(name="baseline"),
+                ResourceLimits(),
+            ).run(
+                "Inspect the project.",
+                project_root=Path(temporary),
+                test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+            )
+
+        self.assertEqual(result.telemetry.events[0]["error_code"], "provider_failure")
+
+    def test_measured_turn_rejects_a_model_switch_after_preflight(self) -> None:
+        model = FakeModel(
+            [
+                final_turn(
+                    "Wrong model output.\nTASK_STATUS: success",
+                    response_model="different-model",
+                )
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = AgentRunner(
+                model,
+                HarnessConfiguration(name="baseline"),
+                ResourceLimits(),
+            ).run(
+                "Inspect the project.",
+                project_root=Path(temporary),
+                test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+            )
+
+        self.assertEqual(result.termination_reason, "provider_error")
+        self.assertFalse(result.agent_completed)
+        self.assertEqual(result.telemetry.total_tokens, 0)
+        self.assertEqual(result.telemetry.events[0]["total_tokens"], 4)
+        self.assertEqual(result.telemetry.events[0]["error_code"], "model_identity")
+        self.assertEqual(result.transcript[0]["identity_contract_error"], True)
+
+    def test_partial_provider_metrics_are_not_promoted_as_complete(self) -> None:
+        telemetry = AgentTelemetry(
+            model_turns=2,
+            reasoning_output_tokens=3,
+            reasoning_token_observations=1,
+            provider_metric_totals={"generation_time_seconds": 1.5},
+            provider_metric_observations={"generation_time_seconds": 1},
+        )
+
+        payload = telemetry.as_dict()
+
+        self.assertIsNone(payload["reasoning_output_tokens"])
+        self.assertEqual(payload["observed_reasoning_output_tokens"], 3)
+        self.assertFalse(payload["reasoning_token_coverage"]["complete"])
+        generation = payload["provider_metrics"]["generation_time_seconds"]
+        self.assertFalse(generation["complete"])
+        self.assertEqual(generation["expected_count"], 2)
+
+    def test_provider_metric_overflow_is_not_serialized_as_infinity(self) -> None:
+        first = replace(
+            tool_turn("list", "list_directory", {}),
+            provider_metrics={"generation_time_seconds": 1e308},
+        )
+        second = replace(
+            final_turn("Done.\nTASK_STATUS: success"),
+            provider_metrics={"generation_time_seconds": 1e308},
+        )
+        model = FakeModel([first, second])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = AgentRunner(
+                model,
+                HarnessConfiguration(name="baseline"),
+                ResourceLimits(),
+            ).run(
+                "Inspect the project.",
+                project_root=Path(temporary),
+                test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+            )
+
+        generation = result.telemetry.as_dict()["provider_metrics"][
+            "generation_time_seconds"
+        ]
+        self.assertTrue(math.isfinite(generation["total"]))
+        self.assertEqual(generation["count"], 1)
+        self.assertFalse(generation["complete"])
+
+    def test_transcript_and_final_answer_capture_bound_oversized_text(self) -> None:
+        raw_answer = (
+            "x" * (TRANSCRIPT_TEXT_LIMIT + 100)
+            + "\nTASK_STATUS: success"
+        )
+        model = FakeModel([final_turn(raw_answer)])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = AgentRunner(
+                model,
+                HarnessConfiguration(name="baseline"),
+                ResourceLimits(),
+            ).run(
+                "Inspect the project.",
+                project_root=Path(temporary),
+                test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+            )
+
+        transcript_text = result.transcript[0]["assistant_content"]
+        self.assertEqual(len(transcript_text["text"]), TRANSCRIPT_TEXT_LIMIT)
+        self.assertEqual(transcript_text["characters"], len(raw_answer))
+        self.assertEqual(
+            transcript_text["sha256"],
+            hashlib.sha256(raw_answer.encode("utf-8")).hexdigest(),
+        )
+        self.assertTrue(transcript_text["truncated"])
+        self.assertLessEqual(
+            len(result.final_answer.encode("utf-8")),
+            FINAL_ANSWER_BYTE_LIMIT,
+        )
+        self.assertIn(FINAL_ANSWER_TRUNCATION_MARKER, result.final_answer)
+        self.assertEqual(
+            result.final_answer_receipt["original_sha256"],
+            hashlib.sha256(raw_answer.encode("utf-8")).hexdigest(),
+        )
+        self.assertTrue(result.final_answer_receipt["truncated"])
+        self.assertTrue(result.claimed_success)
 
 
 if __name__ == "__main__":

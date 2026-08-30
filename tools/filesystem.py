@@ -4,8 +4,18 @@ from pathlib import Path
 from tools.sandbox import resolve_project_path
 
 SEARCHABLE_SUFFIXES: frozenset[str] = frozenset({
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
     ".css",
     ".html",
+    ".h",
+    ".hh",
+    ".hpp",
+    ".hxx",
+    ".inl",
+    ".ipp",
     ".js",
     ".json",
     ".jsx",
@@ -31,6 +41,7 @@ SKIPPED_DIRECTORY_NAMES: frozenset[str] = frozenset({
 })
 MAX_SEARCH_RESULTS: int = 50
 MAX_MATCH_LENGTH: int = 300
+MAX_FILE_READ_CHARS: int = 100_000
 
 #//////////////
 # Read file
@@ -43,7 +54,14 @@ def read_file(project_root: Path, /, path: str) -> str:
 
         #UTF-8 for consistent decoding 
         with open(resolved_path, "r", encoding = "utf-8") as file:
-            return file.read()
+            content = file.read(MAX_FILE_READ_CHARS + 1)
+
+        if len(content) > MAX_FILE_READ_CHARS:
+            return (
+                content[:MAX_FILE_READ_CHARS]
+                + "\n[File truncated at 100,000 characters.]"
+            )
+        return content
 
     
     except (OSError, UnicodeError, ValueError) as error:
@@ -190,6 +208,5 @@ def search_code(
 
     except (OSError, ValueError) as e:
         return f"Error searching code: {e}"
-
 
 

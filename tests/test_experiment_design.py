@@ -146,6 +146,12 @@ class StatisticalAnalysisTests(unittest.TestCase):
             ],
             1.0,
         )
+        self.assertAlmostEqual(
+            comparison["metric_deltas"]["context_exposure_estimated_tokens"][
+                "mean_task_delta"
+            ],
+            1.0,
+        )
         interval = comparison["verified_success_rate_delta_interval"]
         self.assertLessEqual(interval["lower"], 0.25)
         self.assertGreaterEqual(interval["upper"], 0.25)
@@ -166,11 +172,137 @@ class StatisticalAnalysisTests(unittest.TestCase):
         )
         comparison = analysis["comparisons"][0]
 
-        self.assertEqual(comparison["matched_replicate_pairs"], 1)
+        self.assertEqual(comparison["matched_replicate_pairs"], 2)
+        self.assertEqual(comparison["valid_only_matched_replicate_pairs"], 1)
         self.assertEqual(comparison["excluded_pair_count"], 1)
         self.assertEqual(
             comparison["excluded_pair_reasons"],
-            {"infrastructure": 1},
+            {"infrastructure:grader": 1},
+        )
+        self.assertEqual(comparison["verified_success_rate_delta"], 0.0)
+        self.assertEqual(
+            comparison["valid_only_verified_success_rate_delta"],
+            1.0,
+        )
+
+    def test_transient_and_context_failures_remain_in_primary_effect(self) -> None:
+        cases = (
+            ("provider_error", "connection", "provider:connection"),
+            ("context_contract_error", None, "context_contract"),
+        )
+        for termination_reason, provider_error_code, exclusion_reason in cases:
+            with self.subTest(termination_reason=termination_reason):
+                rows = [
+                    _row(
+                        "task-a",
+                        "baseline",
+                        1,
+                        False,
+                        termination_reason=termination_reason,
+                        provider_error_code=provider_error_code,
+                    ),
+                    _row("task-a", "candidate", 1, True),
+                ]
+
+                analysis = analyze_results(
+                    rows,
+                    configuration_order=("baseline", "candidate"),
+                    bootstrap_samples=20,
+                )
+                baseline = analysis["configurations"][0]
+                comparison = analysis["comparisons"][0]
+
+                self.assertEqual(baseline["raw_verified_success_rate"], 0.0)
+                self.assertIsNone(
+                    baseline["valid_only_raw_verified_success_rate"]
+                )
+                self.assertEqual(comparison["matched_replicate_pairs"], 1)
+                self.assertEqual(
+                    comparison["verified_success_rate_delta"],
+                    1.0,
+                )
+                self.assertEqual(
+                    comparison["valid_only_matched_replicate_pairs"],
+                    0,
+                )
+                self.assertIsNone(
+                    comparison["valid_only_verified_success_rate_delta"]
+                )
+                self.assertEqual(
+                    comparison["excluded_pair_reasons"],
+                    {exclusion_reason: 1},
+                )
+
+    def test_deterministic_provider_failures_remain_in_sensitivity_effect(self) -> None:
+        rows = [
+            _row(
+                "task-a",
+                "baseline",
+                1,
+                False,
+                termination_reason="provider_error",
+                provider_error_code="authentication",
+            ),
+            _row("task-a", "candidate", 1, True),
+        ]
+
+        analysis = analyze_results(
+            rows,
+            configuration_order=("baseline", "candidate"),
+            bootstrap_samples=20,
+        )
+        baseline = analysis["configurations"][0]
+        comparison = analysis["comparisons"][0]
+
+        self.assertEqual(baseline["valid_runs"], 1)
+        self.assertEqual(baseline["excluded_runs"], 0)
+        self.assertEqual(comparison["excluded_pair_count"], 0)
+        self.assertEqual(comparison["verified_success_rate_delta"], 1.0)
+        self.assertEqual(
+            comparison["valid_only_verified_success_rate_delta"],
+            1.0,
+        )
+
+    def test_pair_exclusion_reasons_preserve_the_outcome_taxonomy(self) -> None:
+        rows = [
+            _row("task-a", "baseline", 1, False, grader_error=True),
+            _row("task-a", "candidate", 1, True),
+            _row(
+                "task-b",
+                "baseline",
+                1,
+                False,
+                termination_reason="provider_error",
+                provider_error_code="rate_limit",
+            ),
+            _row("task-b", "candidate", 1, True),
+            _row(
+                "task-c",
+                "baseline",
+                1,
+                False,
+                termination_reason="context_contract_error",
+            ),
+            _row("task-c", "candidate", 1, True),
+        ]
+
+        analysis = analyze_results(
+            rows,
+            configuration_order=("baseline", "candidate"),
+            bootstrap_samples=20,
+        )
+        self.assertEqual(analysis["schema_version"], 2)
+        comparison = analysis["comparisons"][0]
+
+        self.assertEqual(comparison["matched_replicate_pairs"], 3)
+        self.assertEqual(comparison["excluded_pair_count"], 3)
+        self.assertEqual(
+            comparison["excluded_pair_reasons"],
+            {
+                "context_contract": 1,
+                "infrastructure:grader": 1,
+                "provider:rate_limit": 1,
+            },
         )
 
 
@@ -196,6 +328,8 @@ def _row(
     tokens: int = 10,
     total_time: float = 1.0,
     grader_error: bool = False,
+    termination_reason: str = "completed",
+    provider_error_code: str | None = None,
 ) -> dict[str, object]:
     return {
         "schema_version": 1,
@@ -204,6 +338,8 @@ def _row(
         "replicate": replicate,
         "verified_success": verified_success,
         "grader_error": grader_error,
+        "termination_reason": termination_reason,
+        "provider_error_code": provider_error_code,
         "preparation_error": None,
         "execution_error": None,
         "total_tokens": tokens,
@@ -212,6 +348,13 @@ def _row(
         "model_time": total_time / 2,
         "tool_time": total_time / 4,
         "peak_memory": 1_000,
+        "context_efficiency": {
+            "status": "complete",
+            "observed_context_exposure_estimated_tokens": tokens,
+            "context_expansion_depth_proxy": 1,
+            "duplicate_information_ratio_proxy": 0.0,
+            "context_utilization_ratio_proxy": 0.0,
+        },
     }
 
 

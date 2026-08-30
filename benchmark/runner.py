@@ -16,9 +16,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from typing import Any
+from urllib.parse import urlsplit
 
 from benchmark.analysis import analyze_results
-from benchmark.config import ModelSettings
+from benchmark.config import (
+    DEFAULT_MODEL_API_VERSION,
+    DEFAULT_MODEL_PROVIDER,
+    ModelSettings,
+)
+from benchmark.context_efficiency import baseline_context_efficiency
 from benchmark.integrations import BcovExporter, build_bcov_observation
 from benchmark.process import ProcessResult, expand_command, run_bounded_command
 from benchmark.schedule import (
@@ -28,7 +34,11 @@ from benchmark.schedule import (
 )
 from benchmark.summary import aggregate_results
 from benchmark.tasks import BenchmarkTask, CommandSpec
-from benchmark.telemetry import PeakMemorySampler
+from benchmark.telemetry import (
+    PeakMemorySampler,
+    discover_listener_pid,
+    process_tree_memory_sampler,
+)
 from harness import (
     AgentRunner,
     AgentRunResult,
@@ -57,12 +67,20 @@ class ExperimentRunner:
         model_factory: ModelFactory | None = None,
         bcov_configuration_map: dict[str, str] | None = None,
         bcov_exporter: BcovExporter | None = None,
+        model_runtime_pid: int | None = None,
     ) -> None:
         self.model_settings = model_settings
         self.results_root = Path(results_root).expanduser().resolve()
         self.model_factory = model_factory or _local_model
         self.bcov_configuration_map = dict(bcov_configuration_map or {})
         self.bcov_exporter = bcov_exporter
+        if model_runtime_pid is not None and (
+            isinstance(model_runtime_pid, bool)
+            or not isinstance(model_runtime_pid, int)
+            or model_runtime_pid <= 0
+        ):
+            raise ValueError("model_runtime_pid must be a positive integer or null.")
+        self.model_runtime_pid = model_runtime_pid
 
     def run(
         self,
@@ -105,8 +123,26 @@ class ExperimentRunner:
         identifier = experiment_id or _new_experiment_id()
         if not _EXPERIMENT_ID.fullmatch(identifier):
             raise ValueError("Experiment ID contains unsupported characters.")
-
         experiment_root = self.results_root / identifier
+        if experiment_root.exists():
+            raise FileExistsError(
+                f"Experiment result directory already exists: {experiment_root}"
+            )
+
+        # A failed provider check must not reserve an experiment ID or create stale output.
+        model = self.model_factory(self.model_settings)
+        preflight = _preflight_model(model, self.model_settings.context_limit)
+        runtime_process_id = self.model_runtime_pid or discover_listener_pid(
+            self.model_settings.base_url
+        )
+        runtime_process_id_source = (
+            "explicit"
+            if self.model_runtime_pid is not None
+            else "auto_detected"
+            if runtime_process_id is not None
+            else "unavailable"
+        )
+
         experiment_root.mkdir(mode=0o700, parents=True, exist_ok=False)
         artifacts_root = experiment_root / "artifacts"
         artifacts_root.mkdir(mode=0o700)
@@ -137,16 +173,20 @@ class ExperimentRunner:
             schedule_sha256=schedule_sha256,
             confidence_level=confidence_level,
             bootstrap_samples=bootstrap_samples,
+            preflight=preflight,
+            runtime_process_id=runtime_process_id,
+            runtime_process_id_source=runtime_process_id_source,
         )
         _atomic_json(manifest_path, manifest)
 
-        model = self.model_factory(self.model_settings)
         rows: list[dict[str, Any]] = []
         for assignment in schedule:
             row = self._run_once(
                 assignment,
                 model,
                 artifacts_root,
+                runtime_process_id=runtime_process_id,
+                runtime_process_id_source=runtime_process_id_source,
             )
             _append_json_line(runs_path, row)
             rows.append(row)
@@ -183,6 +223,9 @@ class ExperimentRunner:
         assignment: RunAssignment,
         model: Any,
         artifacts_root: Path,
+        *,
+        runtime_process_id: int | None,
+        runtime_process_id_source: str,
     ) -> dict[str, Any]:
         task = assignment.task
         configuration = assignment.configuration
@@ -200,6 +243,7 @@ class ExperimentRunner:
         peak_memory: int | None = None
         peak_memory_source = "unavailable"
         memory: dict[str, object] = {
+            "status": "unavailable",
             "source": "unavailable",
             "scope": "unavailable",
             "unit": "bytes",
@@ -207,6 +251,28 @@ class ExperimentRunner:
             "start_bytes": None,
             "peak_bytes": None,
             "end_bytes": None,
+            "average_bytes": None,
+            "sample_count": 0,
+            "failed_sample_count": 0,
+            "last_error": None,
+            "peak_above_start_bytes": None,
+            "host_total_bytes": None,
+        }
+        runtime_memory: dict[str, object] = {
+            "status": "unavailable",
+            "source": "unavailable",
+            "scope": "provider_process_tree",
+            "unit": "bytes",
+            "sampling_window": "agent",
+            "process_id": runtime_process_id,
+            "process_id_source": runtime_process_id_source,
+            "start_bytes": None,
+            "peak_bytes": None,
+            "end_bytes": None,
+            "average_bytes": None,
+            "sample_count": 0,
+            "failed_sample_count": 0,
+            "last_error": None,
             "peak_above_start_bytes": None,
             "host_total_bytes": None,
         }
@@ -223,6 +289,7 @@ class ExperimentRunner:
         preparation_error: str | None = None
         execution_error: str | None = None
         artifact_errors: list[str] = []
+        artifact_receipts: dict[str, dict[str, object]] = {}
 
         with tempfile.TemporaryDirectory(prefix=f"local-agent-{run_id}-") as temporary:
             workspace = Path(temporary) / "workspace"
@@ -269,13 +336,21 @@ class ExperimentRunner:
                 preparation_error = str(error)[:500]
             else:
                 sampler = PeakMemorySampler()
+                runtime_sampler = (
+                    process_tree_memory_sampler(runtime_process_id)
+                    if runtime_process_id is not None
+                    else None
+                )
                 phase_started = monotonic()
                 try:
                     sampler.start()
+                    if runtime_sampler is not None:
+                        runtime_sampler.start()
                     agent_result = AgentRunner(
                         model,
                         configuration,
                         task.limits,
+                        context_limit=self.model_settings.context_limit,
                     ).run(
                         task.prompt,
                         project_root=workspace,
@@ -288,6 +363,8 @@ class ExperimentRunner:
                 except Exception as error:
                     agent_result = _failed_agent_result(str(error)[:500])
                 finally:
+                    if runtime_sampler is not None:
+                        runtime_sampler.stop()
                     sampler.stop()
                     phase_timings["agent"] = monotonic() - phase_started
                     peak_memory = sampler.peak_memory
@@ -296,10 +373,24 @@ class ExperimentRunner:
                         **sampler.as_dict(),
                         "sampling_window": "agent",
                     }
+                    if runtime_sampler is not None:
+                        runtime_memory = {
+                            **runtime_sampler.as_dict(),
+                            "sampling_window": "agent",
+                            "process_id": runtime_process_id,
+                            "process_id_source": runtime_process_id_source,
+                        }
 
                 phase_started = monotonic()
                 try:
-                    _write_agent_artifacts(run_artifacts, agent_result)
+                    artifact_receipts = _write_agent_artifacts(
+                        run_artifacts,
+                        agent_result,
+                        run_id=run_id,
+                        task_id=task.id,
+                        configuration=configuration.name,
+                        replicate=assignment.replicate,
+                    )
                 except OSError as error:
                     artifact_errors.append(f"agent artifacts: {str(error)[:300]}")
                 try:
@@ -365,11 +456,31 @@ class ExperimentRunner:
                         }
                     )
                 phase_timings["evidence"] = monotonic() - phase_started
+                required_evidence_failure = next(
+                    (
+                        result
+                        for result in evidence_results
+                        if result["required"] and result.get("status") != "passed"
+                    ),
+                    None,
+                )
+                if required_evidence_failure is not None and execution_error is None:
+                    execution_error = (
+                        "Required evidence command "
+                        f"{required_evidence_failure['id']!r} did not pass."
+                    )
 
         grader_error = preparation_error is None and execution_error is None and (
             grader_result is None or grader_result.status in {"error", "timeout"}
         )
-        verified_success = grader_result is not None and grader_result.status == "passed"
+        verified_success = (
+            preparation_error is None
+            and execution_error is None
+            and agent_result.agent_completed
+            and agent_result.termination_reason == "completed"
+            and grader_result is not None
+            and grader_result.status == "passed"
+        )
         false_success = (
             agent_result.claimed_success
             and not verified_success
@@ -409,6 +520,10 @@ class ExperimentRunner:
             phase_timings["observability"] = monotonic() - phase_started
 
         telemetry = agent_result.telemetry.as_dict()
+        telemetry["context_efficiency"] = baseline_context_efficiency(
+            agent_result.telemetry.events
+        )
+        provider_metrics = telemetry.get("provider_metrics")
         external_command_time = sum(
             result.duration_seconds
             for result in (setup_result, grader_result)
@@ -417,13 +532,18 @@ class ExperimentRunner:
             float(result.get("duration_seconds", 0.0)) for result in evidence_results
         )
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "sequence": assignment.sequence,
             "replicate": assignment.replicate,
             "configuration_position": assignment.configuration_position,
             "task_id": task.id,
             "configuration": configuration.name,
             "model": self.model_settings.identifier,
+            "provider": self.model_settings.provider,
+            "provider_api_version": self.model_settings.api_version,
+            "model_claim_verification": _model_claim_verification(
+                self.model_settings
+            ),
             "run_id": run_id,
             "verified_success": verified_success,
             "agent_completed": agent_result.agent_completed,
@@ -433,12 +553,45 @@ class ExperimentRunner:
             "peak_memory": peak_memory,
             "peak_memory_source": peak_memory_source,
             "peak_memory_above_start": memory["peak_above_start_bytes"],
+            "average_memory": memory["average_bytes"],
             "memory": memory,
+            "runtime_peak_memory": runtime_memory["peak_bytes"],
+            "runtime_average_memory": runtime_memory["average_bytes"],
+            "runtime_memory": runtime_memory,
+            "provider_time_to_first_token_seconds": _provider_metric_mean(
+                provider_metrics,
+                "time_to_first_token_seconds",
+            ),
+            "provider_generation_time_seconds": _provider_metric_mean(
+                provider_metrics,
+                "generation_time_seconds",
+            ),
+            "provider_reasoning_time_seconds": _provider_metric_mean(
+                provider_metrics,
+                "reasoning_time_seconds",
+            ),
+            "provider_tokens_per_second": _provider_metric_mean(
+                provider_metrics,
+                "tokens_per_second",
+            ),
+            "model_resources": {
+                "kv_cache": {
+                    "size_bytes": None,
+                    "source": "provider_not_exposed",
+                },
+                "runtime_buffers": {
+                    "peak_bytes": None,
+                    "average_bytes": None,
+                    "source": "provider_not_exposed",
+                },
+                "provider_process_tree_memory": runtime_memory,
+            },
             "total_run_wall_clock_time": monotonic() - run_started,
             "external_command_wall_clock_time": external_command_time,
             "phase_timings": phase_timings,
             "termination_reason": agent_result.termination_reason,
             "failure_category": failure_category,
+            "provider_error_code": _provider_error_code(agent_result),
             "agent_error": agent_result.error,
             "preparation_error": preparation_error,
             "execution_error": execution_error,
@@ -454,6 +607,7 @@ class ExperimentRunner:
             "task_metadata": task.metadata,
             "prepared_revision": prepared_revision,
             "patch_sha256": _optional_file_sha256(run_artifacts / "patch.diff"),
+            "artifact_receipts": artifact_receipts,
             "started_at": occurred_at,
             "completed_at": _utc_now(),
             "artifacts": str(run_artifacts),
@@ -488,6 +642,8 @@ class ExperimentRunner:
             false_success=false_success,
             failure_category=failure_category,
             peak_memory_bytes=peak_memory_bytes,
+            provider=self.model_settings.provider,
+            api_version=self.model_settings.api_version,
         )
         payload_path = run_artifacts / "bcov-observation.json"
         _atomic_json(payload_path, payload)
@@ -514,9 +670,12 @@ class ExperimentRunner:
         schedule_sha256: str,
         confidence_level: float,
         bootstrap_samples: int,
+        preflight: dict[str, object],
+        runtime_process_id: int | None,
+        runtime_process_id_source: str,
     ) -> dict[str, object]:
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "experiment_id": experiment_id,
             "started_at": started_at,
             "completed_at": None,
@@ -539,6 +698,21 @@ class ExperimentRunner:
                 "seed": schedule_payload["seed"],
             },
             "model": self.model_settings.as_dict(),
+            "provider": self.model_settings.provider,
+            "provider_api_version": self.model_settings.api_version,
+            "model_claim_verification": _model_claim_verification(
+                self.model_settings
+            ),
+            "model_preflight": preflight,
+            "model_runtime_process_id": runtime_process_id,
+            "model_runtime_process_id_source": runtime_process_id_source,
+            "model_resource_boundaries": {
+                "kv_cache_bytes": "provider_not_exposed",
+                "runtime_buffer_bytes": "provider_not_exposed",
+                "process_tree_rss": (
+                    "configured" if runtime_process_id is not None else "unavailable"
+                ),
+            },
             "harness_git_commit": _git_commit(Path(__file__).resolve().parents[1]),
             "harness_git_clean": _git_clean(Path(__file__).resolve().parents[1]),
             "runtime": _runtime_versions(),
@@ -730,7 +904,8 @@ def _failure_category(
     if (
         preparation_error is not None
         or execution_error is not None
-        or result.termination_reason == "runtime_error"
+        or result.termination_reason
+        in {"runtime_error", "provider_error", "context_contract_error"}
     ):
         return "runtime_failure"
     if grader_error:
@@ -742,6 +917,7 @@ def _failure_category(
         "token_budget",
         "turn_budget",
         "tool_budget",
+        "context_budget",
     }:
         return "budget_exhausted"
     if result.latest_tests_passed is False:
@@ -767,11 +943,64 @@ def _failed_agent_result(error: str) -> AgentRunResult:
     )
 
 
-def _write_agent_artifacts(path: Path, result: AgentRunResult) -> None:
-    (path / "final-answer.txt").write_text(result.final_answer, encoding="utf-8")
-    with (path / "events.jsonl").open("x", encoding="utf-8") as output:
+def _write_agent_artifacts(
+    path: Path,
+    result: AgentRunResult,
+    *,
+    run_id: str,
+    task_id: str,
+    configuration: str,
+    replicate: int,
+) -> dict[str, dict[str, object]]:
+    answer_path = path / "final-answer.txt"
+    answer_path.write_text(result.final_answer, encoding="utf-8")
+    answer_path.chmod(0o600)
+    events_path = path / "events.jsonl"
+    with events_path.open("x", encoding="utf-8") as output:
         for event in result.telemetry.events:
             output.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+    events_path.chmod(0o600)
+    transcript_path = path / "model-transcript.jsonl"
+    with transcript_path.open("x", encoding="utf-8") as output:
+        for entry in result.transcript:
+            output.write(json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n")
+    transcript_path.chmod(0o600)
+    identity: dict[str, object] = {
+        "run_id": run_id,
+        "task_id": task_id,
+        "configuration": configuration,
+        "replicate": replicate,
+    }
+    return {
+        "final_answer": {
+            **identity,
+            "path": answer_path.name,
+            "sha256": _file_sha256(answer_path),
+            "source": result.final_answer_receipt,
+        },
+        "events": {
+            **identity,
+            "path": events_path.name,
+            "sha256": _file_sha256(events_path),
+            "entry_count": len(result.telemetry.events),
+        },
+        "model_transcript": {
+            **identity,
+            "path": transcript_path.name,
+            "sha256": _file_sha256(transcript_path),
+            "entry_count": len(result.transcript),
+        },
+    }
+
+
+def _preflight_model(model: object, context_limit: int | None) -> dict[str, object]:
+    preflight = getattr(model, "preflight", None)
+    if not callable(preflight):
+        raise RuntimeError("Benchmark model does not implement required provider preflight.")
+    receipt = preflight(context_limit=context_limit)
+    if not isinstance(receipt, dict) or receipt.get("status") != "passed":
+        raise RuntimeError("Model preflight did not return a passing receipt.")
+    return receipt
 
 
 def _local_model(settings: ModelSettings) -> LocalModel:
@@ -781,6 +1010,61 @@ def _local_model(settings: ModelSettings) -> LocalModel:
         temperature=settings.temperature,
         sampling_settings=settings.sampling_settings,
     )
+
+
+def _model_claim_verification(settings: ModelSettings) -> dict[str, str]:
+    return {
+        "identifier": "provider_verified_preflight_and_measured_turns",
+        "context_limit": (
+            "provider_capacity_verified"
+            if settings.context_limit is not None
+            else "not_declared"
+        ),
+        "provider": "operator_declared",
+        "api_version": (
+            "operator_declared_known_endpoint_validated"
+            if (
+                settings.provider == DEFAULT_MODEL_PROVIDER
+                and settings.api_version == DEFAULT_MODEL_API_VERSION
+                and urlsplit(settings.base_url).path.rstrip("/") == "/api/v0"
+            )
+            else "operator_declared"
+        ),
+        "revision": (
+            "operator_declared_unverified"
+            if settings.revision is not None
+            else "not_declared"
+        ),
+        "quantization": (
+            "operator_declared_unverified"
+            if settings.quantization is not None
+            else "not_declared"
+        ),
+    }
+
+
+def _provider_metric_mean(metrics: object, name: str) -> float | None:
+    if not isinstance(metrics, dict):
+        return None
+    summary = metrics.get(name)
+    if not isinstance(summary, dict):
+        return None
+    if summary.get("complete") is not True:
+        return None
+    value = summary.get("mean")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _provider_error_code(result: AgentRunResult) -> str | None:
+    if result.termination_reason != "provider_error":
+        return None
+    for event in reversed(result.telemetry.events):
+        value = event.get("error_code")
+        if event.get("type") == "model_turn" and isinstance(value, str):
+            return value
+    return "provider_failure"
 
 
 def _new_experiment_id() -> str:
@@ -813,11 +1097,13 @@ def _atomic_json(path: Path, value: object) -> None:
         json.dumps(value, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+    temporary.chmod(0o600)
     os.replace(temporary, path)
 
 
 def _append_json_line(path: Path, value: object) -> None:
     with path.open("a", encoding="utf-8") as output:
+        path.chmod(0o600)
         output.write(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n")
         output.flush()
         os.fsync(output.fileno())

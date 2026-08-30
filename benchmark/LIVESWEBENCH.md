@@ -114,8 +114,8 @@ python -m benchmark liveswebench import \
   --blackbox-executable /Users/calvin/Documents/blackbox/.venv/bin/blackbox
 ```
 
-For every run, the adapter creates a disposable analysis clone, ingests Python `baseline` and
-`candidate` snapshots into `blackbox-evidence.sqlite3`, and invokes
+For every run, the adapter creates a disposable analysis clone, ingests Python, JavaScript, and
+TypeScript `baseline` and `candidate` snapshots into `blackbox-evidence.sqlite3`, and invokes
 `blackbox evidence HEAD..WORKTREE` with the same `run_id` stored in `runs.jsonl`. The canonical
 schema-v1 bundle is stored as
 `evidence-blackbox-evidence.txt`; baseline/candidate ingestion logs and evidence stderr are retained
@@ -133,7 +133,7 @@ python -m benchmark run \
   --config baseline \
   --model qwen/qwen3-14b \
   --model-revision REPLACE_WITH_EXACT_MODEL_ARTIFACT_REVISION \
-  --base-url http://127.0.0.1:1234/v1 \
+  --base-url http://127.0.0.1:1234/api/v0 \
   --experiment-id liveswebench-pilot-baseline
 ```
 
@@ -142,12 +142,20 @@ Inspect these fields before scaling up:
 - `schedule.json`: the exact seed, replicate count, and execution assignment order;
 - `runs.jsonl`: `preparation_error`, `execution_error`, `artifact_errors`,
   `termination_reason`, `grader_error`, `verified_success`, `false_success`, token counters,
-  agent/whole-run/phase timing, and absolute memory snapshots;
+  agent/whole-run/phase timing, provider timing/reasoning availability, absolute host memory,
+  provider-process-tree memory sampling status, baseline `context_efficiency` proxies, and
+  per-artifact digest/count/identity receipts;
+- `artifacts/<run_id>/events.jsonl`: ordered model/tool events, including fail-open hashed resource
+  exposure and clearly labeled per-tool result-token estimates;
+- `artifacts/<run_id>/model-transcript.jsonl`: owner-only provider-exposed reasoning and bounded
+  tool/model intermediate records;
 - `artifacts/<run_id>/setup.txt` and `liveswebench-setup.log`;
 - `artifacts/<run_id>/patch.diff`;
 - `artifacts/<run_id>/external-verifier.txt` and `liveswebench-hidden-tests.log`;
-- `summary.json`: the aggregate verified and efficiency metrics.
-- `analysis.json`: task-clustered intervals and paired configuration effects.
+- `summary.json`: attempted-denominator primary success plus valid-only system/context efficiency
+  and sensitivity metrics.
+- `analysis.json`: task-clustered primary matched-pair effects plus valid-only system/context
+  efficiency and sensitivity effects.
 
 The strict grader uses exit code `0` for acceptance, `1` for candidate rejection, and `2` for an
 infrastructure failure. This is intentionally stricter than LiveSWEBench's stock log-oriented test

@@ -14,6 +14,8 @@ from benchmark.bcov_registration import (
 )
 from benchmark.config import (
     DEFAULT_CONFIGURATION_FILE,
+    DEFAULT_MODEL_API_VERSION,
+    DEFAULT_MODEL_PROVIDER,
     ModelSettings,
     load_configurations,
 )
@@ -52,11 +54,21 @@ def build_parser() -> argparse.ArgumentParser:
         dest="configurations",
         help="configuration name; repeat for a matrix (default: baseline)",
     )
+    run.add_argument("--provider", default=DEFAULT_MODEL_PROVIDER)
+    run.add_argument("--api-version", default=DEFAULT_MODEL_API_VERSION)
     run.add_argument("--model", default="qwen/qwen3-14b")
     run.add_argument("--model-revision")
-    run.add_argument("--base-url", default="http://127.0.0.1:1234/v1")
+    run.add_argument("--base-url", default="http://127.0.0.1:1234/api/v0")
     run.add_argument("--quantization")
     run.add_argument("--context-limit", type=int)
+    run.add_argument(
+        "--model-runtime-pid",
+        type=int,
+        help=(
+            "optional LM Studio listener/runtime PID for process-tree RSS sampling; "
+            "the loopback listener is auto-detected when possible"
+        ),
+    )
     run.add_argument("--temperature", type=float, default=0.0)
     run.add_argument(
         "--sampling-settings",
@@ -148,11 +160,14 @@ def build_parser() -> argparse.ArgumentParser:
         dest="configurations",
         help="configuration name; repeat to register a subset (default: all)",
     )
-    register.add_argument("--provider", default="lm-studio")
-    register.add_argument("--api-version", default="openai-chat-completions-v1")
+    register.add_argument("--provider", default=DEFAULT_MODEL_PROVIDER)
+    register.add_argument(
+        "--api-version",
+        default=DEFAULT_MODEL_API_VERSION,
+    )
     register.add_argument("--model", default="qwen/qwen3-14b")
     register.add_argument("--model-revision", required=True)
-    register.add_argument("--base-url", default="http://127.0.0.1:1234/v1")
+    register.add_argument("--base-url", default="http://127.0.0.1:1234/api/v0")
     register.add_argument("--quantization")
     register.add_argument("--context-limit", type=int)
     register.add_argument("--temperature", type=float, default=0.0)
@@ -343,6 +358,8 @@ def main(argv: list[str] | None = None) -> int:
             model_settings = ModelSettings(
                 identifier=arguments.model,
                 revision=arguments.model_revision,
+                provider=arguments.provider,
+                api_version=arguments.api_version,
                 base_url=arguments.base_url,
                 quantization=arguments.quantization,
                 context_limit=arguments.context_limit,
@@ -358,8 +375,6 @@ def main(argv: list[str] | None = None) -> int:
                 limits=limits,
                 model_settings=model_settings,
                 code_revision=resolve_clean_code_revision(repository_root),
-                provider=arguments.provider,
-                api_version=arguments.api_version,
                 prompt_version=arguments.prompt_version,
                 timeout_seconds=arguments.timeout,
             )
@@ -380,6 +395,8 @@ def main(argv: list[str] | None = None) -> int:
         model_settings = ModelSettings(
             identifier=arguments.model,
             revision=arguments.model_revision,
+            provider=arguments.provider,
+            api_version=arguments.api_version,
             base_url=arguments.base_url,
             quantization=arguments.quantization,
             context_limit=arguments.context_limit,
@@ -424,6 +441,7 @@ def main(argv: list[str] | None = None) -> int:
             results_root=arguments.results_dir,
             bcov_configuration_map=bcov_configuration_map,
             bcov_exporter=bcov_exporter,
+            model_runtime_pid=arguments.model_runtime_pid,
         ).run(
             tasks,
             configurations,
